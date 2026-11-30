@@ -1,7 +1,0 @@
-{
-  "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "default",
-  "description": "Основное окно BrokeSec",
-  "windows": ["main"],
-  "permissions": ["core:default"]
-}
