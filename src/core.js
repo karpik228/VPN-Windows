@@ -1,5 +1,4 @@
-// Чистая логика без доступа к DOM и Tauri: разбор ключей/подписок и сборка конфига sing-box.
-// Порт HysteriaUriParser.kt и SubscriptionParser.kt из Android-версии.
+// Чистая логика без доступа к DOM и Tauri: разбор ключей/подписок и сборка конфига sing-box 1.11.4.
 (function (root) {
   'use strict';
 
@@ -7,13 +6,24 @@
   const MAX_CORE_NODES = 400;
   const MAX_URLTEST = 40;
   const MAX_PARSED_NODES = 3000;
-  const DISCORD_DOMAINS = ['discord.com', 'discord.gg', 'discord.media', 'discordapp.com', 'discordapp.net', 'discordcdn.com', 'discordstatic.com', 'discord.gift', 'discord.new', 'discordstatus.com'];
+  const MAX_STORED_NODES = 1200;
+  const MAX_SUB_BYTES = 2 * 1024 * 1024;
+
+  const DISCORD_DOMAINS = [
+    'discord.com', 'discord.gg', 'discord.media', 'discord.co', 'discord.design',
+    'discord.dev', 'discord.tools', 'discord.gift', 'discord.new', 'discordstatus.com',
+    'discordapp.com', 'discordapp.net', 'discordcdn.com', 'discordstatic.com',
+    'dis.gd', 'watchanimeattheoffice.com',
+    'discord-attachments-uploads-prd.storage.googleapis.com'
+  ];
+  const DISCORD_PROCESSES = ['Discord.exe', 'DiscordPTB.exe', 'DiscordCanary.exe', 'Update.exe'];
+
   const TCP_DIALER_TYPES = new Set(['vless', 'trojan', 'vmess', 'shadowsocks', 'ss', 'anytls', 'socks']);
   const VALID_UTLS = new Set(['chrome', 'firefox', 'safari', 'ios', 'android', 'edge', '360', 'qq', 'random', 'randomized']);
   const VALID_PACKET_ENC = new Set(['', 'xudp', 'packetaddr']);
   const VALID_ALPN = new Set(['h2', 'http/1.1', 'h3']);
   const VALID_VMESS_SEC = new Set(['auto', 'none', 'zero', 'aes-128-gcm', 'chacha20-poly1305']);
-  const UNSUPPORTED_TRANSPORTS = new Set(['kcp', 'mkcp', 'quic', 'domainsocket', 'ds']);
+  const UNSUPPORTED_TRANSPORTS = new Set(['kcp', 'mkcp', 'quic', 'domainsocket', 'ds', 'xhttp', 'splithttp']);
   const VALID_SS_METHODS = new Set([
     'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305', 'xchacha20-ietf-poly1305',
     '2022-blake3-aes-128-gcm', '2022-blake3-aes-256-gcm', '2022-blake3-chacha20-poly1305',
@@ -76,12 +86,10 @@
     const uniq = [...new Set(parsed)];
     if (uniq.length) return uniq;
     if (net === 'ws' || net === 'httpupgrade') return ['http/1.1'];
-    if (['grpc', 'http', 'h2', 'xhttp', 'splithttp'].includes(net)) return ['h2'];
+    if (['grpc', 'http', 'h2'].includes(net)) return ['h2'];
     return [];
   }
-  function validRealityKey(pbk) {
-    return !!pbk && b64len(pbk) === 32;
-  }
+  function validRealityKey(pbk) { return !!pbk && b64len(pbk) === 32; }
   function validShortId(sid) {
     if (!sid) return true;
     return sid.length <= 16 && sid.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(sid);
@@ -116,7 +124,7 @@
       out.transport = tr;
     } else if (type === 'grpc') {
       out.transport = { type: 'grpc', service_name: (params.servicename && params.servicename.trim()) || rawPath.replace(/^\/+/, '') };
-    } else if (type === 'httpupgrade' || type === 'xhttp' || type === 'splithttp') {
+    } else if (type === 'httpupgrade') {
       out.transport = { type: 'httpupgrade', host: hostHeader, path: rawPath };
     } else if (type === 'http' || type === 'h2') {
       out.transport = { type: 'http', host: [hostHeader], path: rawPath };
@@ -169,7 +177,7 @@
       out.tls = tls;
     }
     applyTransport(out, params, host);
-    return { tag, name: fragment || host + ':' + port, protocol: security === 'reality' ? 'VLESS Reality' : 'VLESS', server: host, port, out };
+    return { tag, name: fragment.trim() || host + ':' + port, protocol: security === 'reality' ? 'VLESS Reality' : 'VLESS', server: host, port, out };
   }
 
   function parseTrojan(uri, idx) {
@@ -192,7 +200,7 @@
       out.tls = tls;
     }
     applyTransport(out, params, host);
-    return { tag, name: fragment || host + ':' + port, protocol: 'Trojan', server: host, port, out };
+    return { tag, name: fragment.trim() || host + ':' + port, protocol: 'Trojan', server: host, port, out };
   }
 
   function parseVmess(uri, idx) {
@@ -226,14 +234,15 @@
     if (params.plugin) return null;
     let method; let password; let host; let port;
     if (rest.includes('@')) {
-      const userRaw = rest.slice(0, rest.indexOf('@'));
-      const hp = rest.slice(rest.indexOf('@') + 1).split('/')[0];
-      const user = userRaw.includes(':') ? decodeOnce(userRaw) : (b64decode(userRaw) || decodeOnce(userRaw));
+      const at = rest.lastIndexOf('@');
+      const userRaw = rest.slice(0, at);
+      const hp = rest.slice(at + 1).split('/')[0];
+      const user = userRaw.includes(':') ? decodeOnce(userRaw) : (b64decode(decodeOnce(userRaw)) || decodeOnce(userRaw));
       const c = user.indexOf(':'); if (c <= 0) return null;
       method = user.slice(0, c).trim().toLowerCase(); password = user.slice(c + 1);
       [host, port] = splitHostPort(hp, 8388);
     } else {
-      const dec = b64decode(rest); if (!dec) return null;
+      const dec = b64decode(decodeOnce(rest)); if (!dec) return null;
       const at = dec.lastIndexOf('@'); if (at <= 0) return null;
       const creds = dec.slice(0, at); const c = creds.indexOf(':'); if (c <= 0) return null;
       method = creds.slice(0, c).trim().toLowerCase(); password = creds.slice(c + 1);
@@ -241,32 +250,56 @@
     }
     if (!validHost(host) || port < 1 || port > 65535 || !VALID_SS_METHODS.has(method) || !validSs2022(method, password)) return null;
     const tag = 'relay-' + idx;
-    return { tag, name: fragment || host + ':' + port, protocol: 'Shadowsocks', server: host, port, out: { type: 'shadowsocks', tag, server: host, server_port: port, method, password } };
+    return { tag, name: fragment.trim() || host + ':' + port, protocol: 'Shadowsocks', server: host, port, out: { type: 'shadowsocks', tag, server: host, server_port: port, method, password } };
   }
 
+  // Без new URL(): корректно переваривает спецсимволы (@, #, :) в пароле Hysteria 2
   function parseHy2(uri, idx) {
-    const normalized = /^hy2:\/\//i.test(uri) ? 'hysteria2://' + uri.slice(6) : uri;
-    let u; try { u = new URL(normalized); } catch (_) { return null; }
-    const server = u.hostname.replace(/^\[|\]$/g, '');
-    if (!validHost(server)) return null;
-    const port = parseInt(u.port, 10) || 443;
-    const password = safeDecode(u.username + (u.password ? ':' + u.password : ''));
+    const { rest, fragment, params } = splitUri(uri);
+    const at = rest.lastIndexOf('@');
+    if (at <= 0) return null;
+    const password = decodeOnce(rest.slice(0, at));
     if (!password) return null;
-    const p = parseQuery(u.search.replace(/^\?/, ''));
-    const sni = p.sni || p.peer || server;
-    const insecure = p.insecure === '1' || p.allowinsecure === '1';
-    const obfsType = p.obfs && p.obfs.toLowerCase() !== 'none' ? p.obfs : null;
-    const obfsPass = p['obfs-password'] || null;
-    const up = parseInt(String(p.upmbps || p.up || '').replace(/\D/g, ''), 10) || 100;
-    const down = parseInt(String(p.downmbps || p.down || '').replace(/\D/g, ''), 10) || 100;
+    const [server, port] = splitHostPort(rest.slice(at + 1).split('/')[0], 443);
+    if (!validHost(server) || port < 1 || port > 65535) return null;
+    const sni = params.sni || params.peer || server;
+    const insecure = isTrue(params.insecure) || isTrue(params.allowinsecure);
+    const obfsType = params.obfs && params.obfs.toLowerCase() !== 'none' ? params.obfs : null;
+    const obfsPass = params['obfs-password'] || null;
+    const up = parseInt(String(params.upmbps || params.up || '').replace(/\D/g, ''), 10) || 100;
+    const down = parseInt(String(params.downmbps || params.down || '').replace(/\D/g, ''), 10) || 100;
     const tag = 'relay-' + idx;
     const out = { type: 'hysteria2', tag, server, server_port: port, password };
     if (up !== 100) out.up_mbps = up;
     if (down !== 100) out.down_mbps = down;
     if (obfsType && obfsPass) out.obfs = { type: obfsType, password: obfsPass };
     out.tls = { enabled: true, server_name: sni, insecure, alpn: ['h3'] };
-    const name = safeDecode(u.hash.replace(/^#/, '')).trim() || server + ':' + port;
-    return { tag, name, protocol: 'Hysteria 2', server, port, out };
+    return { tag, name: fragment.trim() || server + ':' + port, protocol: 'Hysteria 2', server, port, out };
+  }
+
+  function parseTuic(uri, idx) {
+    const { rest, fragment, params } = splitUri(uri);
+    const at = rest.lastIndexOf('@');
+    if (at <= 0) return null;
+    const creds = decodeOnce(rest.slice(0, at));
+    const col = creds.indexOf(':');
+    const uuid = col > 0 ? creds.slice(0, col).trim() : creds.trim();
+    const password = col > 0 ? creds.slice(col + 1) : '';
+    if (!uuid) return null;
+    const [server, port] = splitHostPort(rest.slice(at + 1).split('/')[0], 443);
+    if (!validHost(server) || port < 1 || port > 65535) return null;
+    const cc = String(params.congestion_control || 'bbr').toLowerCase();
+    const udpMode = String(params.udp_relay_mode || 'native').toLowerCase();
+    const sni = params.sni || params.peer || server;
+    const alpn = alpnList(params.alpn, '');
+    const tag = 'relay-' + idx;
+    const out = {
+      type: 'tuic', tag, server, server_port: port, uuid, password,
+      congestion_control: ['cubic', 'new_reno', 'bbr'].includes(cc) ? cc : 'bbr',
+      udp_relay_mode: ['native', 'quic'].includes(udpMode) ? udpMode : 'native',
+      tls: { enabled: true, server_name: sni, insecure: isTrue(params.allowinsecure) || isTrue(params.insecure), alpn: alpn.length ? alpn : ['h3'] }
+    };
+    return { tag, name: fragment.trim() || server + ':' + port, protocol: 'TUIC', server, port, out };
   }
 
   function parseUriLine(line, idx) {
@@ -277,15 +310,17 @@
       if (l.startsWith('vmess://')) return parseVmess(line, idx);
       if (l.startsWith('ss://')) return parseSS(line, idx);
       if (l.startsWith('hysteria2://') || l.startsWith('hy2://')) return parseHy2(line, idx);
+      if (l.startsWith('tuic://')) return parseTuic(line, idx);
     } catch (_) { /* битая строка */ }
     return null;
   }
 
-  function hasSchemes(s) { return /(vless|trojan|vmess|ss|hysteria2|hy2):\/\//i.test(s); }
+  function hasSchemes(s) { return /(vless|trojan|vmess|ss|hysteria2|hy2|tuic):\/\//i.test(s); }
 
   function parseSubscription(body) {
     let text = String(body || '').trim();
     if (!text) return [];
+    if (text.length > MAX_SUB_BYTES) text = text.slice(0, MAX_SUB_BYTES);
     if (!hasSchemes(text)) text = b64decode(text) || text;
     const nodes = []; const used = new Set(); const seen = new Set();
     const lines = text.split(/\r?\n/).map((x) => x.trim()).filter((x) => x && !x.startsWith('#') && !x.startsWith('//'));
@@ -303,16 +338,13 @@
     return nodes;
   }
 
-  // Склейка нескольких списков узлов (встроенный пул): чередуем источники, убираем дубли
-  const MAX_STORED_NODES = 1200;
   function mergeNodeLists(lists) {
     const out = []; const seen = new Set(); const used = new Set();
     const maxLen = Math.max(0, ...lists.map((l) => l.length));
     for (let i = 0; i < maxLen && out.length < MAX_STORED_NODES; i++) {
       for (const list of lists) {
         const n = list[i]; if (!n) continue;
-        const o = JSON.parse(JSON.stringify(n.out)); delete o.tag;
-        const key = JSON.stringify(o);
+        const key = nodeFp(n);
         if (seen.has(key)) continue; seen.add(key);
         let tag = n.tag; let k = 2;
         while (used.has(tag)) { tag = n.tag + '-' + k; k++; }
@@ -324,12 +356,11 @@
     return out;
   }
 
-  // Один ключ → профиль (всё готово для outbound "proxy")
   function parseKey(raw) {
     const line = String(raw || '').trim();
     if (!line) throw new Error('Вставьте ссылку на сервер');
     const n = parseUriLine(line, 1);
-    if (!n) throw new Error('Не удалось разобрать ключ. Поддерживаются hysteria2://, hy2://, vless://, trojan://, vmess://, ss://');
+    if (!n) throw new Error('Не удалось разобрать ключ. Поддерживаются hysteria2://, hy2://, vless://, trojan://, vmess://, ss://, tuic://');
     return { id: uid(), name: n.name, raw: line, protocol: n.protocol, server: n.server, port: n.port, out: n.out };
   }
   function parseKeys(text) {
@@ -345,71 +376,148 @@
     return 'id-' + Math.random().toString(16).slice(2) + Date.now().toString(16);
   }
 
+  // Стабильный отпечаток узла (не зависит от relay-N и имени) для сохранения быстрых узлов после обновления списка
+  function nodeFp(n) {
+    const o = n && n.out ? n.out : {};
+    return [o.type || '', o.server || n.server || '', o.server_port || n.port || '', o.uuid || o.password || '', (o.tls && o.tls.server_name) || ''].join('|');
+  }
   function isReality(n) { return !!(n.out && n.out.tls && n.out.tls.reality && n.out.tls.reality.enabled); }
   function isVision(n) { return !!(n.out && String(n.out.flow || '').toLowerCase().includes('vision')); }
 
-  // ---------- конфиг sing-box ----------
-  // opts: { profile, nodes, cascade, ruSplit, selectedRelay, preferredTags, rulesDir, rules:[имена файлов],
-  //         procBypass:[], secret, directDns }
+  // ---------- конфиг sing-box 1.11.4 ----------
+  // Горячие селекторы: proxy, discord, ru-route — переключаются на лету без переподключения TUN!
   function buildConfig(opts) {
-    const o = Object.assign({ cascade: false, ruSplit: true, selectedRelay: 'auto', preferredTags: [], rules: [], procBypass: [], nodes: [], directDns: '77.88.8.8', logEnabled: true, discordOwn: true }, opts);
-    const useCascade = o.cascade && o.nodes.length > 0;
+    const o = Object.assign({
+      cascade: false, ruSplit: true, selectedRelay: 'auto',
+      preferredFps: [], rulesDir: '', rules: [], procBypass: [],
+      nodes: [], directDns: '77.88.8.8', logEnabled: true, discordOwn: true
+    }, opts);
+
+    const hasOwn = !!(o.profile && o.profile.out);
+    const hasNodes = Array.isArray(o.nodes) && o.nodes.length > 0;
+    const useCascade = (o.cascade || !hasOwn) && hasNodes;
+
     const has = (f) => o.rules.includes(f);
     const hasAds = has('geosite-ads.srs');
-    const hasRu = o.ruSplit && has('geosite-ru.srs') && has('geoip-ru.srs');
+    const hasRu = has('geosite-ru.srs') && has('geoip-ru.srs');
     const rsPath = (f) => (o.rulesDir + '/' + f).replace(/\\/g, '/');
 
-    const dnsRules = [{ outbound: ['any'], server: 'dns-direct' }, { domain_suffix: DISCORD_DOMAINS, server: 'dns-remote' }];
+    const dnsRules = [
+      { outbound: ['any'], server: 'dns-direct' },
+      { domain_suffix: DISCORD_DOMAINS, server: 'dns-remote' }
+    ];
     if (hasAds) dnsRules.push({ rule_set: ['geosite-ads'], server: 'dns-block' });
-    if (o.ruSplit) {
-      dnsRules.push({ domain_suffix: ['oskolkikbg.ru'], server: 'dns-remote' });
-      if (hasRu) dnsRules.push({ rule_set: ['geosite-ru'], server: 'dns-direct' });
-    }
+    if (o.ruSplit && hasRu) dnsRules.push({ rule_set: ['geosite-ru'], server: 'dns-direct' });
 
     const outbounds = [];
-    if (useCascade) {
+
+    // 1. Личный ключ (всегда в графе как 'own', если задан — позволяет переключаться мгновенно)
+    if (hasOwn) {
+      const ownOut = JSON.parse(JSON.stringify(o.profile.out));
+      ownOut.tag = 'own';
+      delete ownOut.domain_resolver;
+      delete ownOut.detour;
+      if (TCP_DIALER_TYPES.has(String(ownOut.type).toLowerCase())) ownOut.connect_timeout = '8s';
+      outbounds.push(ownOut);
+    }
+
+    // 2. Пул каскада (всегда в графе, если загружены узлы)
+    const relayTags = [];
+    if (hasNodes) {
       const rawSel = String(o.selectedRelay).replace(/^hop-/, '');
+      const prefSet = new Set(o.preferredFps || []);
       const byTag = new Map(o.nodes.map((n) => [n.tag, n]));
       const ordered = new Map();
+
       if (o.selectedRelay !== 'auto' && byTag.has(rawSel)) ordered.set(rawSel, byTag.get(rawSel));
-      o.preferredTags.forEach((t) => { if (ordered.size < MAX_CORE_NODES && byTag.has(t) && !ordered.has(t)) ordered.set(t, byTag.get(t)); });
-      [...o.nodes].sort((a, b) => (isReality(a) ? 0 : 1) - (isReality(b) ? 0 : 1) || (isVision(a) ? 0 : 1) - (isVision(b) ? 0 : 1))
-        .forEach((n) => { if (ordered.size < MAX_CORE_NODES && !ordered.has(n.tag)) ordered.set(n.tag, n); });
-      const tags = [];
+      o.nodes.forEach((n) => {
+        if (ordered.size < MAX_CORE_NODES && prefSet.has(nodeFp(n)) && !ordered.has(n.tag)) ordered.set(n.tag, n);
+      });
+      [...o.nodes]
+        .sort((a, b) => (isReality(a) ? 0 : 1) - (isReality(b) ? 0 : 1) || (isVision(a) ? 0 : 1) - (isVision(b) ? 0 : 1))
+        .forEach((n) => {
+          if (ordered.size < MAX_CORE_NODES && !ordered.has(n.tag)) ordered.set(n.tag, n);
+        });
+
       ordered.forEach((n) => {
         const out = JSON.parse(JSON.stringify(n.out));
-        delete out.domain_resolver; delete out.detour;
-        if (TCP_DIALER_TYPES.has(String(out.type).toLowerCase())) out.connect_timeout = '6s';
-        outbounds.push(out); tags.push(n.tag);
+        delete out.domain_resolver;
+        delete out.detour;
+        if (TCP_DIALER_TYPES.has(String(out.type).toLowerCase())) out.connect_timeout = '5s';
+        outbounds.push(out);
+        relayTags.push(n.tag);
       });
-      outbounds.push({ type: 'urltest', tag: AUTO_TAG, outbounds: tags.slice(0, MAX_URLTEST), url: 'http://connectivitycheck.gstatic.com/generate_204', interval: '5m', tolerance: 150, interrupt_exist_connections: false });
-      const def = o.selectedRelay !== 'auto' && tags.includes(rawSel) ? rawSel : AUTO_TAG;
-      outbounds.push({ type: 'selector', tag: 'proxy', outbounds: [AUTO_TAG, ...tags], default: def, interrupt_exist_connections: true });
-    } else {
-      const out = JSON.parse(JSON.stringify(o.profile.out));
-      out.tag = 'proxy'; delete out.domain_resolver; delete out.detour;
-      outbounds.push(out);
-    }
-    // Discord: голос идёт по UDP, а узлы белых списков (vless/trojan) UDP часто не тянут.
-    // В каскаде Discord пускаем через собственный ключ, если он есть и умеет UDP (hysteria2/tuic).
-    const ownOut = o.profile && o.profile.out ? JSON.parse(JSON.stringify(o.profile.out)) : null;
-    const udpCapable = ownOut && /^(hysteria2?|tuic)$/i.test(String(ownOut.type));
-    const discordOwn = useCascade && o.discordOwn && udpCapable;
-    if (discordOwn) { ownOut.tag = 'own'; delete ownOut.domain_resolver; delete ownOut.detour; outbounds.push(ownOut); }
-    outbounds.push({ type: 'direct', tag: 'direct' }, { type: 'block', tag: 'block' }, { type: 'dns', tag: 'dns-out' });
 
+      outbounds.push({
+        type: 'urltest',
+        tag: AUTO_TAG,
+        outbounds: relayTags.slice(0, MAX_URLTEST),
+        url: 'http://connectivitycheck.gstatic.com/generate_204',
+        interval: '3m',
+        tolerance: 120,
+        interrupt_exist_connections: false
+      });
+    }
+
+    // 3. Главный горячий селектор 'proxy'
+    const proxyChoices = [];
+    if (hasOwn) proxyChoices.push('own');
+    if (relayTags.length) proxyChoices.push(AUTO_TAG, ...relayTags);
+    const rawSel = String(o.selectedRelay).replace(/^hop-/, '');
+    let proxyDef = proxyChoices[0];
+    if (useCascade && relayTags.length) {
+      proxyDef = o.selectedRelay !== 'auto' && relayTags.includes(rawSel) ? rawSel : AUTO_TAG;
+    } else if (hasOwn) {
+      proxyDef = 'own';
+    }
+    outbounds.push({
+      type: 'selector',
+      tag: 'proxy',
+      outbounds: proxyChoices,
+      default: proxyDef,
+      interrupt_exist_connections: true
+    });
+
+    // 4. Горячий селектор 'discord' (переключает Discord между личным ключом и каскадом без реконнекта)
+    const discordChoices = hasOwn ? ['own', 'proxy', 'direct'] : ['proxy', 'direct'];
+    const discordDef = hasOwn && o.discordOwn ? 'own' : 'proxy';
+    outbounds.push({
+      type: 'selector',
+      tag: 'discord',
+      outbounds: discordChoices,
+      default: discordDef,
+      interrupt_exist_connections: false
+    });
+
+    // 5. Горячий селектор 'ru-route' (включает/выключает обход РФ без реконнекта)
+    outbounds.push({
+      type: 'selector',
+      tag: 'ru-route',
+      outbounds: ['direct', 'proxy'],
+      default: o.ruSplit ? 'direct' : 'proxy',
+      interrupt_exist_connections: false
+    });
+
+    outbounds.push(
+      { type: 'direct', tag: 'direct' },
+      { type: 'block', tag: 'block' },
+      { type: 'dns', tag: 'dns-out' }
+    );
+
+    // Маршрутизация
     const routeRules = [
       { protocol: 'dns', outbound: 'dns-out' },
       { ip_is_private: true, outbound: 'direct' }
     ];
     if (o.procBypass.length) routeRules.push({ process_name: o.procBypass, outbound: 'direct' });
     if (hasAds) routeRules.push({ rule_set: ['geosite-ads'], outbound: 'block' });
-    const discordOut = discordOwn ? 'own' : 'proxy';
-    routeRules.push({ domain_suffix: DISCORD_DOMAINS, outbound: discordOut });
-    routeRules.push({ process_name: ['Discord.exe', 'DiscordPTB.exe', 'DiscordCanary.exe'], outbound: discordOut });
-    if (o.ruSplit) {
-      routeRules.push({ domain_suffix: ['oskolkikbg.ru'], outbound: 'proxy' });
-      if (hasRu) routeRules.push({ rule_set: ['geosite-ru', 'geoip-ru'], outbound: 'direct' });
+
+    // Discord: процессы + домены идут в горячий селектор 'discord'
+    routeRules.push({ process_name: DISCORD_PROCESSES, outbound: 'discord' });
+    routeRules.push({ domain_suffix: DISCORD_DOMAINS, outbound: 'discord' });
+
+    if (hasRu) {
+      routeRules.push({ rule_set: ['geosite-ru', 'geoip-ru'], outbound: 'ru-route' });
     }
 
     const ruleSets = [];
@@ -417,30 +525,55 @@
     if (hasAds) addSet('geosite-ads', 'geosite-ads.srs');
     if (hasRu) { addSet('geosite-ru', 'geosite-ru.srs'); addSet('geoip-ru', 'geoip-ru.srs'); }
 
-    const route = { rules: routeRules, auto_detect_interface: true, final: 'proxy' };
+    // find_process: true обязателен на Windows для работы process_name (Discord.exe и procBypass)!
+    const route = {
+      find_process: true,
+      rules: routeRules,
+      auto_detect_interface: true,
+      final: 'proxy'
+    };
     if (ruleSets.length) route.rule_set = ruleSets;
 
     return {
-      log: o.logEnabled ? { level: 'info', timestamp: false } : { disabled: true },
-      experimental: { clash_api: { external_controller: '127.0.0.1:19090', secret: o.secret || '' } },
+      log: { level: 'info', timestamp: false },
+      experimental: {
+        clash_api: {
+          external_controller: '127.0.0.1:' + (o.clashPort || 19090),
+          secret: o.secret || ''
+        }
+      },
       dns: {
         servers: [
-          { tag: 'dns-remote', address: (useCascade || !udpCapable) ? 'https://9.9.9.9/dns-query' : 'udp://9.9.9.9', strategy: 'ipv4_only', detour: 'proxy' },
+          { tag: 'dns-remote', address: 'https://9.9.9.9/dns-query', strategy: 'ipv4_only', detour: 'proxy' },
           { tag: 'dns-direct', address: o.directDns, strategy: 'ipv4_only', detour: 'direct' },
           { tag: 'dns-block', address: 'rcode://success' }
         ],
-        rules: dnsRules, final: 'dns-remote', strategy: 'ipv4_only'
+        rules: dnsRules,
+        final: 'dns-remote',
+        strategy: 'ipv4_only'
       },
       inbounds: [{
-        type: 'tun', tag: 'tun-in', address: ['172.19.0.1/30'], mtu: useCascade ? 1280 : 1380,
-        auto_route: true, strict_route: true, stack: 'gvisor', endpoint_independent_nat: true, sniff: true, sniff_override_destination: false
+        type: 'tun',
+        tag: 'tun-in',
+        address: ['172.19.0.1/30'],
+        mtu: 1280,
+        auto_route: true,
+        strict_route: true,
+        stack: 'mixed',
+        endpoint_independent_nat: true,
+        sniff: true,
+        sniff_override_destination: false
       }],
       outbounds,
       route
     };
   }
 
-  const api = { AUTO_TAG, MAX_CORE_NODES, mergeNodeLists, parseKey, parseKeys, parseSubscription, buildConfig, isReality, isVision, uid };
+  const api = {
+    AUTO_TAG, MAX_CORE_NODES, DISCORD_PROCESSES,
+    mergeNodeLists, parseKey, parseKeys, parseSubscription,
+    buildConfig, nodeFp, isReality, isVision, uid
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.BrokeCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);
