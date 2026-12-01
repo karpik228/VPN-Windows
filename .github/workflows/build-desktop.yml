@@ -35,6 +35,9 @@ jobs:
           Invoke-WebRequest -Uri $sbUrl -OutFile sb.zip
           $sbHash = (Get-FileHash sb.zip -Algorithm SHA256).Hash
           Write-Host "sing-box SHA256: $sbHash"
+          if ($sbHash -ne "8A681DBD6FA84F03D41E9E8637A8FF4DF3D1D209556585EBF004B48325F9D70E") {
+            throw "Unexpected sing-box.zip SHA256: $sbHash"
+          }
           Expand-Archive sb.zip -DestinationPath sb
           Copy-Item (Get-ChildItem sb -Recurse -Filter sing-box.exe | Select-Object -First 1).FullName src-tauri/bin/sing-box.exe
 
@@ -42,11 +45,16 @@ jobs:
           Invoke-WebRequest -Uri $wtUrl -OutFile wintun.zip
           $wtHash = (Get-FileHash wintun.zip -Algorithm SHA256).Hash
           Write-Host "wintun SHA256: $wtHash"
-          if ($wtHash -ne "E5B085B7B86E1D90C034F735ECDA2351A9D367F36D562E43F7E7C81A6E40A1E8") {
+          if ($wtHash -ne "07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51") {
             throw "Unexpected wintun.zip SHA256: $wtHash"
           }
           Expand-Archive wintun.zip -DestinationPath wt
           Copy-Item wt/wintun/bin/amd64/wintun.dll src-tauri/bin/wintun.dll
+
+          $sig = Get-AuthenticodeSignature src-tauri/bin/wintun.dll
+          if ($sig.Status -ne 'Valid') {
+            throw "Invalid wintun.dll signature: $($sig.Status)"
+          }
           Get-ChildItem src-tauri/bin
 
       - name: Set app version
