@@ -1,0 +1,864 @@
+// BrokeSec Desktop: оболочка Tauri вокруг ядра sing-box.
+// Интерфейс, разбор ключей и сборка конфига живут во фронтенде (src/app.js, src/core.js);
+// Rust отвечает за процесс ядра, файлы, сеть, трей, автозапуск и безопасные обновления.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::{Child, Command};
+
+const CLASH_BASE: &str = "http://127.0.0.1:19090";
+const USER_AGENT: &str = "BrokeSec-Desktop/1.0";
+const TASK_NAME: &str = "BrokeSec Autostart";
+/// Репозиторий, из которого разрешено ставить обновления.
+const UPDATE_REPO: &str = "karpik228/VPN-Windows";
+/// Открытый ключ ed25519, которым подписываются установщики (приватная часть хранится только в секрете GitHub).
+const UPDATE_PUBKEY_HEX: &str = "b04f3d486189e87cf2297c3fac6200b50b62c07179b0ae5b18c9e9c9a888b5ab";
+
+#[derive(Default)]
+struct CoreState {
+    child: Mutex<Option<Child>>,
+}
+
+struct Flags {
+    close_to_tray: AtomicBool,
+    tray_ok: AtomicBool,
+    autostart_launch: bool,
+}
+
+// ---------- общие помощники ----------
+
+fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn rules_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = data_dir(app)?.join("rules");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn plain_path(p: &Path) -> String {
+    // Убираем префикс \\?\ который Windows добавляет к длинным путям
+    let s = p.to_string_lossy().to_string();
+    s.strip_prefix(r"\\?\").map(|x| x.to_string()).unwrap_or(s)
+}
+
+fn hidden_cmd(program: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut c = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}
+
+/// Непредсказуемый суффикс для имён временных файлов и папок.
+fn unique_suffix() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    h.write_u32(std::process::id());
+    format!("{:016x}", h.finish())
+}
+
+/// Создаёт новую папку в %ProgramData% с доступом только для SYSTEM и администраторов.
+/// Имя случайное, а create_dir не принимает уже существующую папку, поэтому подложить свою нельзя.
+fn secure_dir(prefix: &str) -> Result<PathBuf, String> {
+    let base = std::env::var("ProgramData")
+        .map(PathBuf::from)
+        .map_err(|_| "Не найден каталог ProgramData".to_string())?;
+    let dir = base.join(format!("{prefix}-{}", unique_suffix()));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        let ok = hidden_cmd("icacls")
+            .arg(&dir)
+            .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("Не удалось закрыть папку для обычных пользователей".into());
+        }
+    }
+    Ok(dir)
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    f.write_all(bytes).map_err(|e| e.to_string())
+}
+
+/// Старые папки установщиков обновления удаляем (несколько МБ на каждое обновление).
+fn cleanup_update_dirs() {
+    if let Ok(base) = std::env::var("ProgramData") {
+        if let Ok(rd) = std::fs::read_dir(base) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with("BrokeSec-upd-") {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
+    }
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    let s = s.trim();
+    if !s.is_ascii() || s.len() % 2 != 0 {
+        return Err("некорректный hex".into());
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string()))
+        .collect()
+}
+
+fn host_of(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    // userinfo и порты в адресах, которым мы доверяем, не нужны
+    if authority.contains('@') || authority.contains(':') || authority.is_empty() {
+        return None;
+    }
+    Some(authority.to_ascii_lowercase())
+}
+
+/// Токен GitHub отправляется только на сами серверы GitHub.
+fn token_allowed(url: &str) -> bool {
+    matches!(
+        host_of(url).as_deref(),
+        Some("api.github.com") | Some("raw.githubusercontent.com")
+    )
+}
+
+fn http_client(timeout_s: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(timeout_s))
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            if a.previous().len() < 5 && a.url().scheme() == "https" && a.url().port().is_none() {
+                a.follow()
+            } else {
+                a.stop()
+            }
+        }))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn with_auth(
+    req: reqwest::RequestBuilder,
+    url: &str,
+    token: &Option<String>,
+    accept: &Option<String>,
+) -> reqwest::RequestBuilder {
+    let mut req = req;
+    if let Some(t) = token {
+        if !t.trim().is_empty() && token_allowed(url) {
+            req = req.header("Authorization", format!("Bearer {}", t.trim()));
+        }
+    }
+    if let Some(a) = accept {
+        req = req.header("Accept", a.as_str());
+    }
+    req
+}
+
+// ---------- файлы ----------
+
+#[tauri::command]
+fn paths(app: AppHandle) -> Result<serde_json::Value, String> {
+    let data = data_dir(&app)?;
+    let rules = rules_dir(&app)?;
+    Ok(serde_json::json!({
+        "data": plain_path(&data),
+        "rules": plain_path(&rules),
+    }))
+}
+
+#[tauri::command]
+fn store_read(app: AppHandle) -> Result<String, String> {
+    let file = data_dir(&app)?.join("store.json");
+    if !file.exists() {
+        return Ok(String::new());
+    }
+    std::fs::read_to_string(file).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn store_write(app: AppHandle, json: String) -> Result<(), String> {
+    if json.len() > 20 * 1024 * 1024 {
+        return Err("Слишком большой файл настроек".into());
+    }
+    let dir = data_dir(&app)?;
+    let tmp = dir.join(format!("store.json.{}.tmp", unique_suffix()));
+    let target = dir.join("store.json");
+    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+#[tauri::command]
+fn reset_store(app: AppHandle) -> Result<(), String> {
+    let dir = data_dir(&app)?;
+    let _ = std::fs::remove_file(dir.join("store.json"));
+    let _ = std::fs::remove_file(dir.join("config.json"));
+    Ok(())
+}
+
+// ---------- сеть ----------
+
+#[tauri::command]
+async fn http_get(
+    url: String,
+    token: Option<String>,
+    accept: Option<String>,
+) -> Result<String, String> {
+    if host_of(&url).is_none() {
+        return Err("Разрешены только https-ссылки без порта и логина".into());
+    }
+    let resp = with_auth(http_client(25)?.get(&url), &url, &token, &accept)
+        .send()
+        .await
+        .map_err(|e| format!("{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    if resp.content_length().map(|l| l > 40 * 1024 * 1024).unwrap_or(false) {
+        return Err("Ответ слишком большой".into());
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() > 40 * 1024 * 1024 {
+        return Err("Ответ слишком большой".into());
+    }
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+async fn download_to(url: &str, target: &Path) -> Result<(), String> {
+    let resp = http_client(25)?
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    if resp.content_length().map(|l| l > 20 * 1024 * 1024).unwrap_or(false) {
+        return Err("Файл слишком большой".into());
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() < 32 || bytes.len() > 20 * 1024 * 1024 {
+        return Err("Файл слишком маленький".into());
+    }
+    let tmp = target.with_extension("part");
+    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, target).map_err(|e| e.to_string())
+}
+
+/// Скачивает базы маршрутизации РФ, если их ещё нет (или force = true).
+/// Возвращает список имён файлов, которые есть после операции.
+#[tauri::command]
+async fn ensure_rules(app: AppHandle, force: bool) -> Result<Vec<String>, String> {
+    let dir = rules_dir(&app)?;
+    let items: [(&str, [&str; 2]); 3] = [
+        (
+            "geosite-ru.srs",
+            [
+                "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ru.srs",
+                "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/country/geosite-ru.srs",
+            ],
+        ),
+        (
+            "geoip-ru.srs",
+            [
+                "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ru.srs",
+                "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/country/geoip-ru.srs",
+            ],
+        ),
+        (
+            "geosite-ads.srs",
+            [
+                "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
+                "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geosite-category-ads-all.srs",
+            ],
+        ),
+    ];
+
+    let mut present = Vec::new();
+    for (name, urls) in items.iter() {
+        let target = dir.join(name);
+        let exists = target.exists() && target.metadata().map(|m| m.len() > 32).unwrap_or(false);
+        if exists && !force {
+            present.push(name.to_string());
+            continue;
+        }
+        let mut ok = false;
+        for url in urls.iter() {
+            if download_to(url, &target).await.is_ok() {
+                ok = true;
+                break;
+            }
+        }
+        if ok || exists {
+            present.push(name.to_string());
+        }
+    }
+    Ok(present)
+}
+
+/// Запросы к Clash API ядра. Идут напрямую и без системного прокси.
+#[tauri::command]
+async fn clash(
+    secret: String,
+    method: String,
+    path: String,
+    body: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<(u16, String), String> {
+    // Путь обязан начинаться с «/», иначе "@host" в начале превратил бы запрос в обращение к чужому серверу
+    if !path.starts_with('/') || path.starts_with("//") || path.contains('\\') || path.contains("..") {
+        return Err("Недопустимый путь".into());
+    }
+    let m = match method.as_str() {
+        "GET" => reqwest::Method::GET,
+        "PUT" => reqwest::Method::PUT,
+        "DELETE" => reqwest::Method::DELETE,
+        _ => return Err("Недопустимый метод".into()),
+    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(timeout_ms.unwrap_or(8000).min(30_000)))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = client
+        .request(m, format!("{CLASH_BASE}{path}"))
+        .header("Authorization", format!("Bearer {secret}"));
+    if let Some(b) = body {
+        req = req.header("Content-Type", "application/json").body(b);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    Ok((status, text))
+}
+
+// ---------- ядро sing-box ----------
+
+fn spawn_log_reader<R>(app: AppHandle, stream: R)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tauri::async_runtime::spawn(async move {
+        let mut lines = BufReader::new(stream).lines();
+        while let Ok(Some(mut line)) = lines.next_line().await {
+            if line.len() > 2000 {
+                line.truncate(2000);
+            }
+            let _ = app.emit("core-log", line);
+        }
+    });
+}
+
+/// Останавливает ядро и дожидается выхода процесса: иначе новый запуск упирается в ещё живой туннельный адаптер.
+async fn kill_core(state: &CoreState) {
+    let child = state.child.lock().ok().and_then(|mut g| g.take());
+    if let Some(mut c) = child {
+        let _ = tokio::time::timeout(Duration::from_secs(5), c.kill()).await;
+    }
+}
+
+fn remove_config(app: &AppHandle) {
+    if let Ok(dir) = data_dir(app) {
+        let _ = std::fs::remove_file(dir.join("config.json"));
+    }
+}
+
+fn core_exe(app: &AppHandle) -> Result<PathBuf, String> {
+    let bin_dir = app
+        .path()
+        .resource_dir()
+        .map_err(|e| e.to_string())?
+        .join("bin");
+    let exe_name = if cfg!(windows) { "sing-box.exe" } else { "sing-box" };
+    Ok(bin_dir.join(exe_name))
+}
+
+#[tauri::command]
+async fn core_start(
+    app: AppHandle,
+    state: State<'_, CoreState>,
+    config: String,
+) -> Result<(), String> {
+    kill_core(&state).await;
+    serde_json::from_str::<serde_json::Value>(&config).map_err(|e| format!("Конфиг повреждён: {e}"))?;
+
+    let data = data_dir(&app)?;
+    let cfg_path = data.join("config.json");
+    let cfg_tmp = data.join("config.json.tmp");
+    std::fs::write(&cfg_tmp, config).map_err(|e| e.to_string())?;
+    std::fs::rename(&cfg_tmp, &cfg_path).map_err(|e| e.to_string())?;
+
+    let exe = core_exe(&app)?;
+    let bin_dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    if !exe.exists() {
+        return Err(format!("Не найдено ядро: {}", plain_path(&exe)));
+    }
+
+    let mut cmd = Command::new(&exe);
+    cmd.arg("run")
+        .arg("-c")
+        .arg(plain_path(&cfg_path))
+        .arg("-D")
+        .arg(plain_path(&data))
+        .current_dir(&bin_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = cmd.spawn().map_err(|e| format!("Не удалось запустить ядро: {e}"))?;
+    if let Some(out) = child.stdout.take() {
+        spawn_log_reader(app.clone(), out);
+    }
+    if let Some(err) = child.stderr.take() {
+        spawn_log_reader(app.clone(), err);
+    }
+    let pid = child.id();
+    {
+        let mut guard = state.child.lock().map_err(|e| e.to_string())?;
+        *guard = Some(child);
+    }
+
+    // Следим за процессом: если ядро упало, сообщаем интерфейсу (только за тем процессом, который запустили мы)
+    let watcher_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let state = watcher_app.state::<CoreState>();
+            let exited = {
+                let mut guard = match state.child.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                match guard.as_mut() {
+                    None => return,
+                    Some(child) => {
+                        if child.id() != pid {
+                            return; // уже запущено новое ядро, у него свой наблюдатель
+                        }
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                *guard = None;
+                                Some(status.code().unwrap_or(-1))
+                            }
+                            Ok(None) => None,
+                            Err(_) => {
+                                *guard = None;
+                                Some(-1)
+                            }
+                        }
+                    }
+                }
+            };
+            if let Some(code) = exited {
+                remove_config(&watcher_app);
+                let _ = watcher_app.emit("core-exit", code);
+                return;
+            }
+        }
+    });
+
+    Ok(())
+}
+
+/// После успешного старта ядро уже прочитало конфиг: удаляем файл с ключами и секретом с диска.
+#[tauri::command]
+fn core_forget_config(app: AppHandle) {
+    remove_config(&app);
+}
+
+#[tauri::command]
+async fn core_stop(app: AppHandle, state: State<'_, CoreState>) -> Result<(), String> {
+    kill_core(&state).await;
+    remove_config(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn core_running(state: State<'_, CoreState>) -> bool {
+    state.child.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
+/// Если приложение было закрыто аварийно, ядро могло остаться жить: гасим наше ядро (по пути к exe) при старте.
+fn kill_orphan_core(app: &AppHandle) {
+    remove_config(app);
+    #[cfg(windows)]
+    if let Ok(exe) = core_exe(app) {
+        let p = plain_path(&exe).replace('\'', "''");
+        let script = format!(
+            "Get-CimInstance Win32_Process -Filter \"Name='sing-box.exe'\" | Where-Object {{ $_.ExecutablePath -eq '{p}' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
+        );
+        if let Ok(mut child) = hidden_cmd("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .spawn()
+        {
+            // не ждём дольше 10 секунд: зависший WMI не должен оставить окно скрытым навсегда
+            for _ in 0..50 {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+                    Err(_) => break,
+                }
+            }
+            let _ = child.kill();
+        }
+    }
+}
+
+// ---------- обновления ----------
+
+fn verify_signature(data: &[u8], sig_hex: &str) -> Result<(), String> {
+    let key_bytes: [u8; 32] = hex_decode(UPDATE_PUBKEY_HEX)?
+        .try_into()
+        .map_err(|_| "ключ обновлений повреждён".to_string())?;
+    let key = VerifyingKey::from_bytes(&key_bytes).map_err(|e| e.to_string())?;
+    let sig_bytes = hex_decode(sig_hex)?;
+    let sig = Signature::from_slice(&sig_bytes).map_err(|_| "подпись повреждена".to_string())?;
+    key.verify(data, &sig)
+        .map_err(|_| "подпись не совпала: файл подменён или повреждён".to_string())
+}
+
+fn is_release_asset_url(url: &str) -> bool {
+    let prefix = format!("https://api.github.com/repos/{UPDATE_REPO}/releases/assets/");
+    match url.strip_prefix(&prefix) {
+        Some(id) => !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
+async fn fetch_asset(url: &str, token: &Option<String>, max: usize) -> Result<Vec<u8>, String> {
+    let accept = Some("application/octet-stream".to_string());
+    let resp = with_auth(http_client(300)?.get(url), url, token, &accept)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    if resp.content_length().map(|l| l as usize > max).unwrap_or(false) {
+        return Err("Файл слишком большой".into());
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() > max {
+        return Err("Файл слишком большой".into());
+    }
+    Ok(bytes.to_vec())
+}
+
+/// Скачивает установщик и его подпись, проверяет подпись, запускает установщик и закрывает приложение.
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    state: State<'_, CoreState>,
+    url: String,
+    sig_url: String,
+    token: Option<String>,
+) -> Result<(), String> {
+    if !is_release_asset_url(&url) || !is_release_asset_url(&sig_url) {
+        return Err("Адрес обновления не из официального репозитория".into());
+    }
+    let sig = fetch_asset(&sig_url, &token, 4096).await?;
+    let sig_hex = String::from_utf8(sig).map_err(|_| "подпись повреждена".to_string())?;
+    let bytes = fetch_asset(&url, &token, 300 * 1024 * 1024).await?;
+    if bytes.len() < 1_000_000 {
+        return Err("Файл обновления выглядит повреждённым".into());
+    }
+    verify_signature(&bytes, &sig_hex)?;
+
+    // Новая закрытая папка с непредсказуемым именем: обычный процесс не сможет подменить файл между проверкой и запуском
+    let dir = secure_dir("BrokeSec-upd")?;
+    let path = dir.join("BrokeSec-setup.exe");
+    write_new(&path, &bytes)?;
+    let again = std::fs::read(&path).map_err(|e| e.to_string())?;
+    verify_signature(&again, &sig_hex)?;
+
+    kill_core(&state).await;
+    remove_config(&app);
+    std::process::Command::new(&path)
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
+    app.exit(0);
+    Ok(())
+}
+
+// ---------- автозапуск (планировщик заданий: запуск от администратора без окна UAC) ----------
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn task_xml(exe: &str, user: &str) -> String {
+    let exe = xml_escape(exe);
+    let user = xml_escape(user);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>BrokeSec: запуск при входе в Windows</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId><Delay>PT10S</Delay></LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{exe}</Command><Arguments>--autostart</Arguments></Exec>
+  </Actions>
+</Task>"#
+    )
+}
+
+#[tauri::command]
+fn get_autostart() -> bool {
+    hidden_cmd("schtasks")
+        .args(["/Query", "/TN", TASK_NAME])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn set_autostart(enable: bool) -> Result<(), String> {
+    if !enable {
+        let _ = hidden_cmd("schtasks").args(["/Delete", "/TN", TASK_NAME, "/F"]).output();
+        return if get_autostart() { Err("Не удалось удалить задание автозапуска".into()) } else { Ok(()) };
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let user = format!(
+        "{}\\{}",
+        std::env::var("USERDOMAIN").unwrap_or_default(),
+        std::env::var("USERNAME").unwrap_or_default()
+    );
+    let xml = task_xml(&plain_path(&exe), &user);
+    // schtasks читает XML в UTF-16 LE с меткой порядка байтов
+    let mut bytes: Vec<u8> = vec![0xFF, 0xFE];
+    for u in xml.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let sdir = secure_dir("BrokeSec-task")?;
+    let file = sdir.join("task.xml");
+    write_new(&file, &bytes)?;
+    let out = hidden_cmd("schtasks")
+        .args(["/Create", "/TN", TASK_NAME, "/XML", &plain_path(&file), "/F"])
+        .output();
+    let _ = std::fs::remove_dir_all(&sdir);
+    let out = out.map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Планировщик отказал: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+#[tauri::command]
+fn launched_by_autostart(flags: State<'_, Flags>) -> bool {
+    flags.autostart_launch
+}
+
+// ---------- окно и трей ----------
+
+#[tauri::command]
+fn set_close_to_tray(flags: State<'_, Flags>, enable: bool) {
+    flags.close_to_tray.store(enable, Ordering::Relaxed);
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+fn quit_app(app: &AppHandle) {
+    let state = app.state::<CoreState>();
+    tauri::async_runtime::block_on(kill_core(&state));
+    remove_config(app);
+    app.exit(0);
+}
+
+fn build_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let show = MenuItem::with_id(app, "show", "Открыть BrokeSec", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Выход (отключить VPN)", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let mut builder = TrayIconBuilder::with_id("main")
+        .tooltip("BrokeSec")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main(app),
+            "quit" => quit_app(app),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
+fn main() {
+    let autostart_launch = std::env::args().any(|a| a == "--autostart");
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app);
+        }))
+        .manage(CoreState::default())
+        .manage(Flags {
+            close_to_tray: AtomicBool::new(true),
+            tray_ok: AtomicBool::new(false),
+            autostart_launch,
+        })
+        .invoke_handler(tauri::generate_handler![
+            paths,
+            store_read,
+            store_write,
+            reset_store,
+            http_get,
+            install_update,
+            ensure_rules,
+            core_start,
+            core_stop,
+            core_forget_config,
+            core_running,
+            clash,
+            get_autostart,
+            set_autostart,
+            launched_by_autostart,
+            set_close_to_tray
+        ])
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            kill_orphan_core(&handle);
+            cleanup_update_dirs();
+            let flags = app.state::<Flags>();
+            match build_tray(app) {
+                Ok(()) => flags.tray_ok.store(true, Ordering::Relaxed),
+                Err(_) => flags.tray_ok.store(false, Ordering::Relaxed),
+            }
+            // При автозапуске окно остаётся в трее, но только если трей действительно создан
+            let hide = autostart_launch && flags.tray_ok.load(Ordering::Relaxed);
+            if !hide {
+                show_main(&handle);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let flags = window.app_handle().state::<Flags>();
+                if flags.close_to_tray.load(Ordering::Relaxed) && flags.tray_ok.load(Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("ошибка запуска BrokeSec");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            let state = app_handle.state::<CoreState>();
+            tauri::async_runtime::block_on(kill_core(&state));
+            remove_config(app_handle);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_roundtrip() {
+        let sig = "58c85d294f000548fbeecf77f30e1b85489406d36b1a0390a3595a60fcb72699b0816c83e13c0a451eb189e59bd2e396f17cb508bee571639462da54e58f2003";
+        assert!(verify_signature(b"brokesec-test", sig).is_ok());
+        assert!(verify_signature(b"brokesec-tesT", sig).is_err());
+        assert!(verify_signature(b"brokesec-test", "00").is_err());
+    }
+
+    #[test]
+    fn asset_url_allowlist() {
+        let ok = format!("https://api.github.com/repos/{UPDATE_REPO}/releases/assets/12345");
+        assert!(is_release_asset_url(&ok));
+        assert!(!is_release_asset_url("https://api.github.com/repos/evil/x/releases/assets/1"));
+        assert!(!is_release_asset_url(&format!("{ok}/../x")));
+        assert!(!is_release_asset_url("https://evil.com/repos/karpik228/VPN-Windows/releases/assets/1"));
+    }
+
+    #[test]
+    fn host_parsing() {
+        assert_eq!(host_of("https://raw.githubusercontent.com/a/b").as_deref(), Some("raw.githubusercontent.com"));
+        assert!(host_of("http://x.com/").is_none());
+        assert!(host_of("https://user@evil.com/").is_none());
+        assert!(host_of("https://evil.com:444/").is_none());
+        assert!(token_allowed("https://api.github.com/repos/x"));
+        assert!(!token_allowed("https://cdn.jsdelivr.net/gh/x"));
+    }
+}
