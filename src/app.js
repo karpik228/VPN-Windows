@@ -25,7 +25,7 @@
     settings: { log: true, discordOwn: true, autoUpdate: true, token: '' }
   };
   const st = {
-    status: 'DISCONNECTED', error: '', ownBlockedWarn: false,
+    status: 'DISCONNECTED', error: '', ownBlockedWarn: false, proxyFallback: false,
     down: 0, up: 0, total: 0, ping: -1, since: 0,
     activeRelay: '', delays: {}, testing: false, updatingSub: false, updatingRules: false,
     logs: [], paths: null, secret: '', rulesPresent: [], coreTags: [],
@@ -148,9 +148,13 @@
   async function waitCore(maxMs) {
     const t0 = Date.now();
     while (Date.now() - t0 < maxMs) {
+      if (userStopped) return false;
       if (!(await invoke('core_running'))) return false;
-      try { const r = await clash('GET', '/version', null, 1200); if (r.status === 200) return true; } catch (_) { /* ядро стартует */ }
-      await sleep(300);
+      try {
+        const r = await clash('GET', '/version', null, 1200);
+        if (r.status === 200) return true;
+      } catch (_) { /* ядро ещё поднимает Wintun */ }
+      await sleep(400);
     }
     return false;
   }
@@ -159,40 +163,35 @@
   async function syncHotSelectors() {
     if (st.status !== 'CONNECTED') return;
     try {
-      // 1. Главный селектор proxy (личный ключ или каскад)
       if (st.hasOwnInCore) {
         const target = store.cascade && st.hasNodesInCore
           ? (store.selectedRelay === 'auto' ? Core.AUTO_TAG : store.selectedRelay)
           : 'own';
         await clash('PUT', '/proxies/proxy', { name: target }, 3000);
       }
-      // 2. Селектор discord
       if (st.hasOwnInCore) {
         await clash('PUT', '/proxies/discord', { name: store.settings.discordOwn ? 'own' : 'proxy' }, 3000);
       }
-      // 3. Селектор ru-route
       await clash('PUT', '/proxies/ru-route', { name: store.ruSplit ? 'direct' : 'proxy' }, 3000);
       await refreshActiveRelay();
     } catch (_) { /* ядро перезапускается */ }
   }
 
-  // ---------- подключение с авто-ретраем и без блокирующих загрузок ----------
+  // ---------- подключение с длинным ожиданием Wintun и авто-фолбэком ----------
   async function connect() {
     if (st.status === 'CONNECTING') return;
     const seq = ++connectSeq;
     userStopped = false;
-    st.status = 'CONNECTING'; st.error = ''; st.ownBlockedWarn = false; renderAll();
+    st.status = 'CONNECTING'; st.error = ''; st.ownBlockedWarn = false; st.proxyFallback = false; renderAll();
 
     try {
       let profile = activeProfile();
-      // Если своего ключа нет, автоматически включаем каскад — подключение в 1 клик!
       if (!profile && !store.cascade) {
         store.cascade = true;
         saveSoon();
         renderCascade();
       }
 
-      // Не блокируем старт на скачивании баз РФ: берём то, что уже есть, а недостающее докачаем в фоне
       if (!st.rulesPresent.length && st.paths && st.paths.rules) {
         invoke('ensure_rules', { force: false }).then((r) => { st.rulesPresent = r || []; }).catch(() => {});
       }
@@ -203,34 +202,45 @@
         if (!store.nodes.length) throw new Error('Не удалось загрузить узлы. Проверьте интернет или добавьте свой ключ.');
       }
 
-      const cfg = Core.buildConfig({
-        profile, nodes: store.nodes, cascade: store.cascade, ruSplit: store.ruSplit,
-        selectedRelay: store.selectedRelay, preferredFps: store.liveFps,
-        rulesDir: st.paths ? st.paths.rules : '', rules: st.rulesPresent,
-        procBypass: store.procBypass, secret: '',
-        logEnabled: store.settings.log, discordOwn: store.settings.discordOwn
-      });
+      if (await invoke('core_running')) {
+        try { await invoke('core_stop'); } catch (_) {}
+        await sleep(500);
+      }
 
-      const special = new Set([Core.AUTO_TAG, 'proxy', 'discord', 'ru-route', 'own', 'direct', 'block', 'dns-out']);
-      st.coreTags = cfg.outbounds.filter((o) => !special.has(o.tag)).map((o) => o.tag);
-      st.hasOwnInCore = cfg.outbounds.some((o) => o.tag === 'own');
-      st.hasNodesInCore = st.coreTags.length > 0;
-
-      // До 2 попыток старта (спасает при холодном старте Wintun или подвисшем старом процессе)
+      // Попытка 1: полноценный TUN (даём Windows до 26с на поднятие Wintun)
+      // Попытка 2: если драйвер Wintun заблокирован/завис в Windows — мгновенный системный прокси
       let ready = false;
-      for (let attempt = 1; attempt <= 2; attempt++) {
+      for (const proxyOnly of [false, true]) {
         if (userStopped || seq !== connectSeq) return;
-        try { await invoke('core_stop'); } catch (_) { /* зачистка предыдущего процесса */ }
-        await sleep(attempt === 1 ? 200 : 750);
-
         st.secret = randomSecret();
-        cfg.experimental.clash_api.secret = st.secret;
-        log('Запуск ядра' + (attempt > 1 ? ' (попытка 2)' : '') + ' · режим: ' + (store.cascade ? 'каскад' : (profile ? profile.name : 'авто')));
+        const cfg = Core.buildConfig({
+          profile, nodes: store.nodes, cascade: store.cascade, ruSplit: store.ruSplit,
+          selectedRelay: store.selectedRelay, preferredFps: store.liveFps,
+          rulesDir: st.paths ? st.paths.rules : '', rules: st.rulesPresent,
+          procBypass: store.procBypass, secret: st.secret,
+          logEnabled: store.settings.log, discordOwn: store.settings.discordOwn,
+          proxyOnly
+        });
+
+        const special = new Set([Core.AUTO_TAG, 'proxy', 'discord', 'ru-route', 'own', 'direct']);
+        st.coreTags = cfg.outbounds.filter((o) => !special.has(o.tag)).map((o) => o.tag);
+        st.hasOwnInCore = cfg.outbounds.some((o) => o.tag === 'own');
+        st.hasNodesInCore = st.coreTags.length > 0;
+
+        if (!proxyOnly) {
+          log('Запуск ядра · режим: ' + (store.cascade ? 'каскад' : (profile ? profile.name : 'авто')));
+        } else {
+          log('TUN-интерфейс не ответил вовремя, переключаюсь на режим системного прокси…');
+        }
 
         await invoke('core_start', { config: JSON.stringify(cfg) });
-        ready = await waitCore(14000);
-        if (ready) break;
+        ready = await waitCore(proxyOnly ? 8000 : 26000);
+        if (ready) {
+          st.proxyFallback = proxyOnly;
+          break;
+        }
         try { await invoke('core_stop'); } catch (_) {}
+        await sleep(600);
       }
 
       if (userStopped || seq !== connectSeq) return;
@@ -244,7 +254,10 @@
       lastTotals = null; seenConn.clear();
       startPollers();
 
-      // Фоновая докачка баз РФ, если их ещё не было
+      if (st.proxyFallback) {
+        toast('Подключено через системный прокси (TUN недоступен в Windows)');
+      }
+
       if (st.rulesPresent.length < 3) {
         invoke('ensure_rules', { force: false }).then((r) => {
           if (r && r.length > st.rulesPresent.length) { st.rulesPresent = r; reconnectIfNeeded(); }
@@ -252,10 +265,8 @@
       }
 
       if (store.cascade) {
-        // Мгновенно запускаем быстрый зонд первых 48 узлов в 16 потоков
         testNodes('fast');
       } else if (st.hasOwnInCore) {
-        // Проверяем через 4 секунды, не заблокирован ли личный VPS белыми списками
         setTimeout(() => verifyOwnHealth(seq), 4000);
       }
     } catch (e) {
@@ -286,18 +297,17 @@
     connectSeq++;
     stopPollers();
     try { await invoke('core_stop'); } catch (_) { /* уже остановлено */ }
-    st.status = 'DISCONNECTED'; st.down = 0; st.up = 0; st.ping = -1; st.activeRelay = ''; st.since = 0; st.ownBlockedWarn = false;
+    st.status = 'DISCONNECTED'; st.down = 0; st.up = 0; st.ping = -1; st.activeRelay = ''; st.since = 0; st.ownBlockedWarn = false; st.proxyFallback = false;
     hist.down.fill(0); hist.up.fill(0);
     log('Отключено');
     await saveNow();
     renderAll();
   }
 
-  // Вызывается ТОЛЬКО когда реально изменился состав конфига (новый ключ, список процессов, новая подписка)
   async function reconnectIfNeeded() {
     if (st.status === 'CONNECTED') {
       await disconnect();
-      await sleep(250);
+      await sleep(300);
       await connect();
     }
   }
@@ -332,7 +342,7 @@
         const bytes = (c.upload || 0) + (c.download || 0);
         const delta = Math.max(0, bytes - (seenConn.get(id) || 0)); seenConn.set(id, bytes);
         const chains = c.chains || [];
-        if (chains.includes('block')) b += delta;
+        if (chains.includes('block') || chains.includes('reject')) b += delta;
         else if (chains.includes('direct')) d += delta;
         else p += delta;
       });
@@ -412,7 +422,6 @@
           st.delays[tag] = ms;
           if (ms > 0) {
             live++;
-            // В режиме авто-выбора при быстром старте сразу переключаемся на первый живой узел
             if (mode === 'fast' && !switchedFast && store.selectedRelay === 'auto') {
               switchedFast = true;
               clash('PUT', '/proxies/' + Core.AUTO_TAG, { name: tag }, 2000).then(() => refreshActiveRelay()).catch(() => {});
@@ -523,7 +532,7 @@
     const cls = st.status === 'CONNECTED' ? 'connected' : st.status === 'CONNECTING' ? 'connecting' : st.status === 'ERROR' ? 'error' : '';
     const title = { DISCONNECTED: 'ОТКЛЮЧЕНО', CONNECTING: 'ПОДКЛЮЧЕНИЕ…', CONNECTED: 'ЗАЩИЩЕНО', ERROR: 'СБОЙ' }[st.status];
     let sub = 'Нажмите, чтобы подключиться';
-    if (st.status === 'CONNECTED') sub = '↓ ' + fmtSpeed(st.down) + ' · ↑ ' + fmtSpeed(st.up) + ' Мбит/с';
+    if (st.status === 'CONNECTED') sub = '↓ ' + fmtSpeed(st.down) + ' · ↑ ' + fmtSpeed(st.up) + ' Мбит/с' + (st.proxyFallback ? ' · прокси' : '');
     if (st.status === 'CONNECTING') sub = 'Запускаю ядро sing-box';
     if (st.status === 'ERROR') sub = 'Подробности справа';
     const cur = '<svg width="24" height="30" viewBox="0 0 22 28" aria-hidden="true"><path d="M2 2 L2 22 L7.5 17 L11.5 26 L15 24.5 L11 15.5 L18.5 15.5 Z" fill="FILL" stroke="#050505" stroke-width="1.6" stroke-linejoin="round"/></svg>';
@@ -549,7 +558,7 @@
     if (store.cascade) mid = st.activeRelay ? nodeName(st.activeRelay) : 'каскад (авто)';
     const live = liveNodesCount();
     el.className = 'chain' + (on ? ' on' : '');
-    el.innerHTML = `<div class="cn"><small>ИСТОЧНИК</small><b>Этот ПК</b></div><div class="link"><i></i></div>
+    el.innerHTML = `<div class="cn"><small>${st.proxyFallback ? 'СИСТ. ПРОКСИ' : 'ИСТОЧНИК (TUN)'}</small><b>Этот ПК</b></div><div class="link"><i></i></div>
       <div class="cn mid"><small>${store.cascade ? 'КАСКАД' + (on && live ? ' · ' + live + ' живых' : '') : 'УЗЕЛ'}</small><b class="ell">${esc(mid)}</b></div><div class="link"><i></i></div>
       <div class="cn"><small>НАЗНАЧЕНИЕ</small><b>Интернет</b></div>`;
   }
@@ -876,7 +885,6 @@
     'copy-logs': () => { navigator.clipboard.writeText(st.logs.join('\n')).then(() => toast('Журнал скопирован'), () => toast('Не удалось скопировать')); },
     'clear-logs': () => { st.logs = []; renderModal(); },
 
-    // Мгновенные переключатели без разрыва VPN:
     'cascade-on': async () => {
       if (store.cascade) return;
       store.cascade = true; st.ownBlockedWarn = false; saveSoon(); renderAll();
@@ -976,7 +984,6 @@
     renderAll();
     log('BrokeSec Desktop ' + st.version + ' запущен');
 
-    // Фоновая инициализация баз РФ при запуске без блокировки UI
     invoke('ensure_rules', { force: false }).then((r) => { st.rulesPresent = r || []; }).catch(() => {});
 
     if (store.settings.autoUpdate) {
