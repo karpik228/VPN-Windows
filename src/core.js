@@ -253,7 +253,6 @@
     return { tag, name: fragment.trim() || host + ':' + port, protocol: 'Shadowsocks', server: host, port, out: { type: 'shadowsocks', tag, server: host, server_port: port, method, password } };
   }
 
-  // Без new URL(): корректно переваривает спецсимволы (@, #, :) в пароле Hysteria 2
   function parseHy2(uri, idx) {
     const { rest, fragment, params } = splitUri(uri);
     const at = rest.lastIndexOf('@');
@@ -376,7 +375,6 @@
     return 'id-' + Math.random().toString(16).slice(2) + Date.now().toString(16);
   }
 
-  // Стабильный отпечаток узла (не зависит от relay-N и имени) для сохранения быстрых узлов после обновления списка
   function nodeFp(n) {
     const o = n && n.out ? n.out : {};
     return [o.type || '', o.server || n.server || '', o.server_port || n.port || '', o.uuid || o.password || '', (o.tls && o.tls.server_name) || ''].join('|');
@@ -385,12 +383,12 @@
   function isVision(n) { return !!(n.out && String(n.out.flow || '').toLowerCase().includes('vision')); }
 
   // ---------- конфиг sing-box 1.11.4 ----------
-  // Горячие селекторы: proxy, discord, ru-route — переключаются на лету без переподключения TUN!
   function buildConfig(opts) {
     const o = Object.assign({
       cascade: false, ruSplit: true, selectedRelay: 'auto',
       preferredFps: [], rulesDir: '', rules: [], procBypass: [],
-      nodes: [], directDns: '77.88.8.8', logEnabled: true, discordOwn: true
+      nodes: [], directDns: '77.88.8.8', logEnabled: true, discordOwn: true,
+      proxyOnly: false
     }, opts);
 
     const hasOwn = !!(o.profile && o.profile.out);
@@ -411,7 +409,6 @@
 
     const outbounds = [];
 
-    // 1. Личный ключ (всегда в графе как 'own', если задан — позволяет переключаться мгновенно)
     if (hasOwn) {
       const ownOut = JSON.parse(JSON.stringify(o.profile.out));
       ownOut.tag = 'own';
@@ -421,7 +418,6 @@
       outbounds.push(ownOut);
     }
 
-    // 2. Пул каскада (всегда в графе, если загружены узлы)
     const relayTags = [];
     if (hasNodes) {
       const rawSel = String(o.selectedRelay).replace(/^hop-/, '');
@@ -459,7 +455,6 @@
       });
     }
 
-    // 3. Главный горячий селектор 'proxy'
     const proxyChoices = [];
     if (hasOwn) proxyChoices.push('own');
     if (relayTags.length) proxyChoices.push(AUTO_TAG, ...relayTags);
@@ -478,7 +473,6 @@
       interrupt_exist_connections: true
     });
 
-    // 4. Горячий селектор 'discord' (переключает Discord между личным ключом и каскадом без реконнекта)
     const discordChoices = hasOwn ? ['own', 'proxy', 'direct'] : ['proxy', 'direct'];
     const discordDef = hasOwn && o.discordOwn ? 'own' : 'proxy';
     outbounds.push({
@@ -489,7 +483,6 @@
       interrupt_exist_connections: false
     });
 
-    // 5. Горячий селектор 'ru-route' (включает/выключает обход РФ без реконнекта)
     outbounds.push({
       type: 'selector',
       tag: 'ru-route',
@@ -498,21 +491,17 @@
       interrupt_exist_connections: false
     });
 
-    outbounds.push(
-      { type: 'direct', tag: 'direct' },
-      { type: 'block', tag: 'block' },
-      { type: 'dns', tag: 'dns-out' }
-    );
+    outbounds.push({ type: 'direct', tag: 'direct' });
 
-    // Маршрутизация
+    // Современные rule_actions для sing-box 1.11+ (без legacy special outbounds)
     const routeRules = [
-      { protocol: 'dns', outbound: 'dns-out' },
+      { action: 'sniff' },
+      { protocol: 'dns', action: 'hijack-dns' },
       { ip_is_private: true, outbound: 'direct' }
     ];
     if (o.procBypass.length) routeRules.push({ process_name: o.procBypass, outbound: 'direct' });
-    if (hasAds) routeRules.push({ rule_set: ['geosite-ads'], outbound: 'block' });
+    if (hasAds) routeRules.push({ rule_set: ['geosite-ads'], action: 'reject' });
 
-    // Discord: процессы + домены идут в горячий селектор 'discord'
     routeRules.push({ process_name: DISCORD_PROCESSES, outbound: 'discord' });
     routeRules.push({ domain_suffix: DISCORD_DOMAINS, outbound: 'discord' });
 
@@ -525,7 +514,6 @@
     if (hasAds) addSet('geosite-ads', 'geosite-ads.srs');
     if (hasRu) { addSet('geosite-ru', 'geosite-ru.srs'); addSet('geoip-ru', 'geoip-ru.srs'); }
 
-    // find_process: true обязателен на Windows для работы process_name (Discord.exe и procBypass)!
     const route = {
       find_process: true,
       rules: routeRules,
@@ -533,6 +521,26 @@
       final: 'proxy'
     };
     if (ruleSets.length) route.rule_set = ruleSets;
+
+    const inbounds = o.proxyOnly
+      ? [{
+          type: 'mixed',
+          tag: 'mixed-in',
+          listen: '127.0.0.1',
+          listen_port: 20808,
+          set_system_proxy: true
+        }]
+      : [{
+          type: 'tun',
+          tag: 'tun-in',
+          interface_name: 'BrokeSec',
+          address: ['172.19.0.1/30'],
+          mtu: 1280,
+          auto_route: true,
+          strict_route: true,
+          stack: 'gvisor',
+          endpoint_independent_nat: true
+        }];
 
     return {
       log: { level: 'info', timestamp: false },
@@ -552,18 +560,7 @@
         final: 'dns-remote',
         strategy: 'ipv4_only'
       },
-      inbounds: [{
-        type: 'tun',
-        tag: 'tun-in',
-        address: ['172.19.0.1/30'],
-        mtu: 1280,
-        auto_route: true,
-        strict_route: true,
-        stack: 'mixed',
-        endpoint_independent_nat: true,
-        sniff: true,
-        sniff_override_destination: false
-      }],
+      inbounds,
       outbounds,
       route
     };
