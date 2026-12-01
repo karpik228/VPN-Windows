@@ -1,5 +1,5 @@
 'use strict';
-// BrokeSec Desktop: интерфейс и управление подключением.
+// BrokeSec Desktop: интерфейс, авто-восстановление и управление подключением без лишних разрывов.
 (function () {
   const Core = window.BrokeCore;
   const T = window.__TAURI__;
@@ -19,18 +19,21 @@
   const store = {
     profiles: [], activeProfileId: '',
     subs: [], activeSubId: BUILTIN_ID,
-    nodes: [], liveTags: [], lastSubUpdate: 0,
+    nodes: [], liveFps: [], lastSubUpdate: 0,
     cascade: false, ruSplit: true, selectedRelay: 'auto',
     procBypass: [], traffic: {}, route: { direct: 0, proxy: 0, blocked: 0 },
     settings: { log: true, discordOwn: true, autoUpdate: true, token: '' }
   };
   const st = {
-    status: 'DISCONNECTED', error: '', down: 0, up: 0, total: 0, ping: -1, since: 0,
+    status: 'DISCONNECTED', error: '', ownBlockedWarn: false,
+    down: 0, up: 0, total: 0, ping: -1, since: 0,
     activeRelay: '', delays: {}, testing: false, updatingSub: false, updatingRules: false,
     logs: [], paths: null, secret: '', rulesPresent: [], coreTags: [],
+    hasOwnInCore: false, hasNodesInCore: false,
     version: '0.0.0', update: null, updating: false, checkingUpdate: false
   };
   let userStopped = false;
+  let connectSeq = 0;
   let pollTimer = null; let pingTimer = null; let saveTimer = null;
   let lastTotals = null; const seenConn = new Map();
   let modal = null; let nodeQuery = ''; let nodeFilter = 'all'; let showAllDead = false;
@@ -48,15 +51,22 @@
     return '0 МБ';
   }
   function fmtSpeed(bps) { return (bps * 8 / 1e6).toFixed(1); }
-  function fmtClock(ms) { const s = Math.max(0, Math.floor(ms / 1000)); const p = (n) => String(n).padStart(2, '0'); return p(Math.floor(s / 3600)) + ':' + p(Math.floor(s / 60) % 60) + ':' + p(s % 60); }
-  function dayKey(offset) { const d = new Date(); d.setDate(d.getDate() - (offset || 0)); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+  function fmtClock(ms) {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    const p = (n) => String(n).padStart(2, '0');
+    return p(Math.floor(s / 3600)) + ':' + p(Math.floor(s / 60) % 60) + ':' + p(s % 60);
+  }
+  function dayKey(offset) {
+    const d = new Date(); d.setDate(d.getDate() - (offset || 0));
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
   function toast(text) {
     const el = $('toast'); el.textContent = text; el.classList.remove('hidden');
     clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.add('hidden'), 3400);
   }
   function log(line) {
     if (!store.settings.log) return;
-    const clean = String(line).replace(/\u001b\[[;\d]*m/g, '').trim();
+    const clean = String(line).replace(/\u001b\[[;\d]*m/g, '').replace(/(ghp_|github_pat_)[A-Za-z0-9_]+/g, '***').trim();
     if (!clean) return;
     st.logs.push(clean);
     if (st.logs.length > 2000) st.logs.splice(0, st.logs.length - 2000);
@@ -70,15 +80,18 @@
   async function loadStore() {
     try {
       const raw = await invoke('store_read');
-      if (raw) { const j = JSON.parse(raw); Object.assign(store, j); store.settings = Object.assign({ log: true, discordOwn: true, autoUpdate: true, token: '' }, j.settings || {}); }
-    } catch (e) { /* первый запуск или повреждённый файл */ }
-    // старая подписка по умолчанию мертва (404): заменяем встроенным пулом
+      if (raw) {
+        const j = JSON.parse(raw);
+        Object.assign(store, j);
+        store.settings = Object.assign({ log: true, discordOwn: true, autoUpdate: true, token: '' }, j.settings || {});
+      }
+    } catch (_) { /* первый запуск */ }
     store.subs = (store.subs || []).filter((s) => s.id !== 'default_wl_sub' && s.url);
     if (store.activeSubId !== BUILTIN_ID && !store.subs.find((s) => s.id === store.activeSubId)) store.activeSubId = BUILTIN_ID;
     if (!store.route) store.route = { direct: 0, proxy: 0, blocked: 0 };
     if (!store.traffic) store.traffic = {};
     if (!Array.isArray(store.procBypass)) store.procBypass = [];
-    if (!Array.isArray(store.liveTags)) store.liveTags = [];
+    if (!Array.isArray(store.liveFps)) store.liveFps = [];
   }
   function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNow, 600); }
   async function saveNow() {
@@ -121,7 +134,13 @@
   }
 
   async function clash(method, path, body, timeoutMs) {
-    const res = await invoke('clash', { secret: st.secret, method, path, body: body ? JSON.stringify(body) : null, timeoutMs: timeoutMs || 8000 });
+    const res = await invoke('clash', {
+      secret: st.secret,
+      method,
+      path,
+      body: body ? JSON.stringify(body) : null,
+      timeoutMs: timeoutMs || 6000
+    });
     const status = res[0]; const text = res[1];
     let json = null; try { json = JSON.parse(text); } catch (_) { /* не JSON */ }
     return { status, json, text };
@@ -130,51 +149,117 @@
     const t0 = Date.now();
     while (Date.now() - t0 < maxMs) {
       if (!(await invoke('core_running'))) return false;
-      try { const r = await clash('GET', '/version', null, 1500); if (r.status === 200) return true; } catch (_) { /* ядро ещё стартует */ }
-      await sleep(400);
+      try { const r = await clash('GET', '/version', null, 1200); if (r.status === 200) return true; } catch (_) { /* ядро стартует */ }
+      await sleep(300);
     }
     return false;
   }
 
-  // ---------- подключение ----------
+  // ---------- горячее переключение маршрутов без разрыва TUN ----------
+  async function syncHotSelectors() {
+    if (st.status !== 'CONNECTED') return;
+    try {
+      // 1. Главный селектор proxy (личный ключ или каскад)
+      if (st.hasOwnInCore) {
+        const target = store.cascade && st.hasNodesInCore
+          ? (store.selectedRelay === 'auto' ? Core.AUTO_TAG : store.selectedRelay)
+          : 'own';
+        await clash('PUT', '/proxies/proxy', { name: target }, 3000);
+      }
+      // 2. Селектор discord
+      if (st.hasOwnInCore) {
+        await clash('PUT', '/proxies/discord', { name: store.settings.discordOwn ? 'own' : 'proxy' }, 3000);
+      }
+      // 3. Селектор ru-route
+      await clash('PUT', '/proxies/ru-route', { name: store.ruSplit ? 'direct' : 'proxy' }, 3000);
+      await refreshActiveRelay();
+    } catch (_) { /* ядро перезапускается */ }
+  }
+
+  // ---------- подключение с авто-ретраем и без блокирующих загрузок ----------
   async function connect() {
     if (st.status === 'CONNECTING') return;
-    const profile = activeProfile();
-    if (!profile && !(store.cascade && store.nodes.length)) { if (!profile) { openModal('add'); return; } }
+    const seq = ++connectSeq;
     userStopped = false;
-    st.status = 'CONNECTING'; st.error = ''; renderAll();
+    st.status = 'CONNECTING'; st.error = ''; st.ownBlockedWarn = false; renderAll();
+
     try {
-      st.rulesPresent = await invoke('ensure_rules', { force: false });
-      if (store.ruSplit && st.rulesPresent.length < 3) log('Базы РФ скачаны не полностью: обход РФ может быть неполным');
-      if (store.cascade && !store.nodes.length) {
-        log('Узлов нет: загружаю подписку…');
-        await updateSubscription(true);
-        if (!store.nodes.length) throw new Error('Каскад включён, но узлов нет. Проверьте источник в «Узлы и подписки».');
+      let profile = activeProfile();
+      // Если своего ключа нет, автоматически включаем каскад — подключение в 1 клик!
+      if (!profile && !store.cascade) {
+        store.cascade = true;
+        saveSoon();
+        renderCascade();
       }
-      st.secret = randomSecret();
+
+      // Не блокируем старт на скачивании баз РФ: берём то, что уже есть, а недостающее докачаем в фоне
+      if (!st.rulesPresent.length && st.paths && st.paths.rules) {
+        invoke('ensure_rules', { force: false }).then((r) => { st.rulesPresent = r || []; }).catch(() => {});
+      }
+
+      if (store.cascade && !store.nodes.length) {
+        log('Загружаю пул узлов для каскада…');
+        await updateSubscription(true);
+        if (!store.nodes.length) throw new Error('Не удалось загрузить узлы. Проверьте интернет или добавьте свой ключ.');
+      }
+
       const cfg = Core.buildConfig({
         profile, nodes: store.nodes, cascade: store.cascade, ruSplit: store.ruSplit,
-        selectedRelay: store.selectedRelay, preferredTags: store.liveTags,
-        rulesDir: st.paths.rules, rules: st.rulesPresent,
-        procBypass: store.procBypass, secret: st.secret,
+        selectedRelay: store.selectedRelay, preferredFps: store.liveFps,
+        rulesDir: st.paths ? st.paths.rules : '', rules: st.rulesPresent,
+        procBypass: store.procBypass, secret: '',
         logEnabled: store.settings.log, discordOwn: store.settings.discordOwn
       });
-      const special = new Set([Core.AUTO_TAG, 'proxy', 'own', 'direct', 'block', 'dns-out']);
+
+      const special = new Set([Core.AUTO_TAG, 'proxy', 'discord', 'ru-route', 'own', 'direct', 'block', 'dns-out']);
       st.coreTags = cfg.outbounds.filter((o) => !special.has(o.tag)).map((o) => o.tag);
-      log('Запуск ядра (' + (store.cascade ? 'каскад' : profile.name) + ')');
-      await invoke('core_start', { config: JSON.stringify(cfg, null, 2) });
-      const ready = await waitCore(20000);
+      st.hasOwnInCore = cfg.outbounds.some((o) => o.tag === 'own');
+      st.hasNodesInCore = st.coreTags.length > 0;
+
+      // До 2 попыток старта (спасает при холодном старте Wintun или подвисшем старом процессе)
+      let ready = false;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        if (userStopped || seq !== connectSeq) return;
+        try { await invoke('core_stop'); } catch (_) { /* зачистка предыдущего процесса */ }
+        await sleep(attempt === 1 ? 200 : 750);
+
+        st.secret = randomSecret();
+        cfg.experimental.clash_api.secret = st.secret;
+        log('Запуск ядра' + (attempt > 1 ? ' (попытка 2)' : '') + ' · режим: ' + (store.cascade ? 'каскад' : (profile ? profile.name : 'авто')));
+
+        await invoke('core_start', { config: JSON.stringify(cfg) });
+        ready = await waitCore(14000);
+        if (ready) break;
+        try { await invoke('core_stop'); } catch (_) {}
+      }
+
+      if (userStopped || seq !== connectSeq) return;
       if (!ready) {
         const tail = st.logs.slice(-6).join('\n');
-        await invoke('core_stop');
-        throw new Error('Ядро не запустилось за 20 секунд.' + (tail ? '\n' + tail : '\n(журнал выключен: включите его в настройках и повторите)'));
+        throw new Error('Ядро не запустилось.' + (tail ? '\n' + tail : '\nПроверьте, что программа запущена от имени администратора.'));
       }
+
       st.status = 'CONNECTED'; st.since = Date.now(); st.down = 0; st.up = 0; st.total = 0; st.ping = -1; st.delays = {};
       hist.down.fill(0); hist.up.fill(0);
       lastTotals = null; seenConn.clear();
       startPollers();
-      if (store.cascade) testNodes('quick');
+
+      // Фоновая докачка баз РФ, если их ещё не было
+      if (st.rulesPresent.length < 3) {
+        invoke('ensure_rules', { force: false }).then((r) => {
+          if (r && r.length > st.rulesPresent.length) { st.rulesPresent = r; reconnectIfNeeded(); }
+        }).catch(() => {});
+      }
+
+      if (store.cascade) {
+        // Мгновенно запускаем быстрый зонд первых 48 узлов в 16 потоков
+        testNodes('fast');
+      } else if (st.hasOwnInCore) {
+        // Проверяем через 4 секунды, не заблокирован ли личный VPS белыми списками
+        setTimeout(() => verifyOwnHealth(seq), 4000);
+      }
     } catch (e) {
+      if (userStopped || seq !== connectSeq) return;
       st.status = 'ERROR'; st.error = String(e && e.message ? e.message : e);
       log('Ошибка: ' + st.error);
       stopPollers();
@@ -182,26 +267,47 @@
     renderAll();
   }
 
+  async function verifyOwnHealth(seq) {
+    if (st.status !== 'CONNECTED' || store.cascade || seq !== connectSeq || !st.hasOwnInCore) return;
+    try {
+      const r = await clash('GET', '/proxies/own/delay?url=' + encodeURIComponent(DELAY_URL) + '&timeout=4500', null, 6000);
+      if (!(r.json && r.json.delay > 0)) {
+        st.ownBlockedWarn = true;
+        renderNotices();
+      }
+    } catch (_) {
+      st.ownBlockedWarn = true;
+      renderNotices();
+    }
+  }
+
   async function disconnect() {
     userStopped = true;
+    connectSeq++;
     stopPollers();
     try { await invoke('core_stop'); } catch (_) { /* уже остановлено */ }
-    st.status = 'DISCONNECTED'; st.down = 0; st.up = 0; st.ping = -1; st.activeRelay = ''; st.since = 0;
+    st.status = 'DISCONNECTED'; st.down = 0; st.up = 0; st.ping = -1; st.activeRelay = ''; st.since = 0; st.ownBlockedWarn = false;
     hist.down.fill(0); hist.up.fill(0);
     log('Отключено');
     await saveNow();
     renderAll();
   }
+
+  // Вызывается ТОЛЬКО когда реально изменился состав конфига (новый ключ, список процессов, новая подписка)
   async function reconnectIfNeeded() {
-    if (st.status === 'CONNECTED') { await disconnect(); await sleep(400); await connect(); }
+    if (st.status === 'CONNECTED') {
+      await disconnect();
+      await sleep(250);
+      await connect();
+    }
   }
 
   // ---------- опросы ядра ----------
   function startPollers() {
     stopPollers();
     pollTimer = setInterval(pollOnce, 1500);
-    pingTimer = setInterval(pingOnce, 15000);
-    setTimeout(pingOnce, 1500);
+    pingTimer = setInterval(pingOnce, 12000);
+    setTimeout(pingOnce, 1200);
   }
   function stopPollers() { clearInterval(pollTimer); clearInterval(pingTimer); pollTimer = pingTimer = null; }
   let polling = false; let tick = 0;
@@ -209,7 +315,7 @@
     if (polling || st.status !== 'CONNECTED') return;
     polling = true;
     try {
-      const r = await clash('GET', '/connections', null, 2500);
+      const r = await clash('GET', '/connections', null, 2000);
       const j = r.json; if (!j) return;
       const dl = j.downloadTotal || 0; const ul = j.uploadTotal || 0; const now = Date.now();
       if (lastTotals) {
@@ -226,29 +332,35 @@
         const bytes = (c.upload || 0) + (c.download || 0);
         const delta = Math.max(0, bytes - (seenConn.get(id) || 0)); seenConn.set(id, bytes);
         const chains = c.chains || [];
-        if (chains.includes('block')) b += delta; else if (chains.includes('direct')) d += delta; else p += delta;
+        if (chains.includes('block')) b += delta;
+        else if (chains.includes('direct')) d += delta;
+        else p += delta;
       });
       seenConn.forEach((_, k) => { if (!alive.has(k)) seenConn.delete(k); });
       store.route.direct += d; store.route.proxy += p; store.route.blocked += b;
       tick++;
-      if (tick % 4 === 0) { await refreshActiveRelay(); saveSoon(); renderStats(); }
+      if (tick % 3 === 0) { await refreshActiveRelay(); saveSoon(); renderStats(); }
       renderHero(); renderTelemetry(); drawGraph();
     } catch (_) { /* ядро занято */ } finally { polling = false; }
   }
   async function pingOnce() {
     if (st.status !== 'CONNECTED') return;
     try {
-      const r = await clash('GET', '/proxies/proxy/delay?url=' + encodeURIComponent(DELAY_URL) + '&timeout=5000', null, 7000);
+      const r = await clash('GET', '/proxies/proxy/delay?url=' + encodeURIComponent(DELAY_URL) + '&timeout=4500', null, 6000);
       st.ping = r.json && r.json.delay > 0 ? r.json.delay : -1;
+      if (st.ping > 0) st.ownBlockedWarn = false;
       renderTelemetry();
     } catch (_) { st.ping = -1; }
   }
   async function refreshActiveRelay() {
-    if (!store.cascade) { st.activeRelay = ''; return; }
+    if (!store.cascade) { st.activeRelay = ''; renderChain(); return; }
     try {
-      const r = await clash('GET', '/proxies/proxy', null, 3000);
+      const r = await clash('GET', '/proxies/proxy', null, 2500);
       let now = r.json && r.json.now;
-      if (now === Core.AUTO_TAG) { const a = await clash('GET', '/proxies/' + Core.AUTO_TAG, null, 3000); now = a.json && a.json.now; }
+      if (now === Core.AUTO_TAG) {
+        const a = await clash('GET', '/proxies/' + Core.AUTO_TAG, null, 2500);
+        now = a.json && a.json.now;
+      }
       st.activeRelay = now || '';
       renderChain();
     } catch (_) { /* не критично */ }
@@ -273,7 +385,6 @@
         if (!nodes.length) throw new Error('В подписке нет поддерживаемых узлов');
       }
       store.nodes = nodes; store.lastSubUpdate = Date.now(); store.selectedRelay = 'auto'; st.delays = {};
-      store.liveTags = [];
       await saveNow();
       if (!silent) toast('Загружено узлов: ' + nodes.length);
     } catch (e) {
@@ -284,26 +395,46 @@
   }
 
   async function testNodes(mode) {
-    if (st.status !== 'CONNECTED' || !store.cascade || st.testing) return;
+    if (st.status !== 'CONNECTED' || !store.cascade || st.testing || !st.coreTags.length) return;
     st.testing = true; renderCascade(); if (modal === 'nodes') renderModal();
     const all = st.coreTags.slice();
-    const tags = mode === 'all' ? all : all.slice(0, 60);
-    let idx = 0; let live = 0;
+    const tags = mode === 'all' ? all : all.slice(0, 48);
+    const timeout = mode === 'fast' ? 2800 : 4200;
+    const workers = mode === 'fast' ? 16 : 10;
+    let idx = 0; let live = 0; let switchedFast = false;
+
     const worker = async () => {
       while (idx < tags.length && st.status === 'CONNECTED') {
         const tag = tags[idx++];
         try {
-          const r = await clash('GET', '/proxies/' + encodeURIComponent(tag) + '/delay?url=' + encodeURIComponent(DELAY_URL) + '&timeout=4500', null, 6500);
+          const r = await clash('GET', '/proxies/' + encodeURIComponent(tag) + '/delay?url=' + encodeURIComponent(DELAY_URL) + '&timeout=' + timeout, null, timeout + 1500);
           const ms = r.json && r.json.delay > 0 ? r.json.delay : 0;
-          st.delays[tag] = ms; if (ms > 0) live++;
+          st.delays[tag] = ms;
+          if (ms > 0) {
+            live++;
+            // В режиме авто-выбора при быстром старте сразу переключаемся на первый живой узел
+            if (mode === 'fast' && !switchedFast && store.selectedRelay === 'auto') {
+              switchedFast = true;
+              clash('PUT', '/proxies/' + Core.AUTO_TAG, { name: tag }, 2000).then(() => refreshActiveRelay()).catch(() => {});
+            }
+          }
         } catch (_) { st.delays[tag] = 0; }
-        if (idx % 6 === 0 && modal === 'nodes') renderModal();
+        if (idx % 8 === 0 && modal === 'nodes') renderModal();
       }
     };
-    await Promise.all(Array.from({ length: 8 }, worker));
+    await Promise.all(Array.from({ length: workers }, worker));
     st.testing = false;
-    const liveSorted = Object.keys(st.delays).filter((t) => st.delays[t] > 0).sort((a, b) => st.delays[a] - st.delays[b]).slice(0, 40);
-    if (liveSorted.length) { store.liveTags = liveSorted; saveSoon(); }
+
+    const byTag = new Map(store.nodes.map((n) => [n.tag, n]));
+    const liveSortedTags = Object.keys(st.delays).filter((t) => st.delays[t] > 0).sort((a, b) => st.delays[a] - st.delays[b]);
+    if (liveSortedTags.length) {
+      store.liveFps = liveSortedTags.slice(0, 50).map((t) => byTag.get(t)).filter(Boolean).map((n) => Core.nodeFp(n));
+      saveSoon();
+      if (store.selectedRelay === 'auto') {
+        await clash('PUT', '/proxies/' + Core.AUTO_TAG, { name: liveSortedTags[0] }, 2000).catch(() => {});
+        await refreshActiveRelay();
+      }
+    }
     log('Проверка узлов: живых ' + live + ' из ' + tags.length);
     if (mode === 'all') toast('Живых узлов: ' + live);
     renderCascade(); renderChain(); if (modal === 'nodes') renderModal();
@@ -314,17 +445,21 @@
     if (st.status === 'CONNECTED' && store.cascade) {
       const name = tag === 'auto' ? Core.AUTO_TAG : tag;
       try {
-        const r = await clash('PUT', '/proxies/proxy', { name });
+        const r = await clash('PUT', '/proxies/proxy', { name }, 3000);
         if (r.status >= 300) toast('Узел не принят ядром');
         await refreshActiveRelay();
-      } catch (e) { toast('Не удалось переключить узел'); }
+      } catch (_) { toast('Не удалось переключить узел'); }
     }
     renderModal(); renderCascade(); renderChain();
   }
 
   // ---------- обновления приложения ----------
   function verParts(v) { return String(v).replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0); }
-  function isNewer(a, b) { const x = verParts(a); const y = verParts(b); for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; }
+  function isNewer(a, b) {
+    const x = verParts(a); const y = verParts(b);
+    for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); }
+    return false;
+  }
   async function checkUpdate(manual) {
     if (st.checkingUpdate) return;
     st.checkingUpdate = true; if (modal === 'settings') renderModal();
@@ -332,8 +467,10 @@
       const body = await httpGet('https://api.github.com/repos/' + REPO + '/releases/latest', 'application/vnd.github+json');
       const j = JSON.parse(body);
       const asset = (j.assets || []).find((a) => /\.exe$/i.test(a.name));
-      if (j.tag_name && asset && isNewer(j.tag_name, st.version)) {
-        st.update = { tag: j.tag_name, url: asset.url, name: asset.name };
+      const hasToken = !!(store.settings.token || '').trim();
+      const dlUrl = asset ? (hasToken ? asset.url : (asset.browser_download_url || asset.url)) : '';
+      if (j.tag_name && asset && dlUrl && isNewer(j.tag_name, st.version)) {
+        st.update = { tag: j.tag_name, url: dlUrl, name: asset.name };
         if (manual) toast('Доступна версия ' + j.tag_name);
       } else { st.update = null; if (manual) toast('Установлена последняя версия'); }
     } catch (e) {
@@ -349,7 +486,11 @@
   }
 
   // ---------- отрисовка ----------
-  function renderAll() { renderHeader(); renderNotices(); renderHero(); renderTelemetry(); renderKey(); renderCascade(); renderRu(); renderStats(); renderUpdate(); drawGraph(); if (modal) renderModal(); }
+  function renderAll() {
+    renderHeader(); renderNotices(); renderHero(); renderTelemetry();
+    renderKey(); renderCascade(); renderRu(); renderStats(); renderUpdate();
+    drawGraph(); if (modal) renderModal();
+  }
 
   function renderHeader() {
     const on = st.status === 'CONNECTED';
@@ -368,8 +509,12 @@
       h += `<div class="card red hud"><div class="eyebrow mono">СБОЙ ПОДКЛЮЧЕНИЯ</div><div class="errbox">${esc(st.error)}</div>
         <div class="steps"><div><b>1</b><span>Проверьте интернет без VPN</span></div>
         <div><b>2</b><span>Включите «Каскад»: он найдёт живой узел</span></div>
-        <div><b>3</b><span>Откройте журнал, скопируйте и отправьте разработчику</span></div></div>
+        <div><b>3</b><span>Скопируйте журнал и отправьте разработчику</span></div></div>
         <div class="row" style="margin-top:12px"><button class="btn primary grow" data-action="connect">Повторить</button><button class="btn ghost" data-action="copy-error">Копировать</button><button class="btn ghost" data-action="dismiss-error">Скрыть</button></div></div>`;
+    } else if (st.status === 'CONNECTED' && st.ownBlockedWarn && !store.cascade) {
+      h += `<div class="card red hud"><div class="eyebrow mono">СЕРВЕР НЕ ОТВЕЧАЕТ</div>
+        <div class="hint" style="color:var(--t1)">Ваш ключ недоступен (возможно, оператор включил белые списки). Включите каскад одним нажатием без разрыва сети:</div>
+        <div class="row" style="margin-top:10px"><button class="btn primary grow" data-action="cascade-on">Включить каскад</button><button class="btn ghost" data-action="dismiss-warn">Скрыть</button></div></div>`;
     }
     $('notices').innerHTML = h;
   }
@@ -400,8 +545,8 @@
     const el = $('chain'); if (!el) return;
     const p = activeProfile();
     const on = st.status === 'CONNECTED';
-    let mid = p ? p.name : 'ключ';
-    if (store.cascade) mid = st.activeRelay ? nodeName(st.activeRelay) : 'каскад';
+    let mid = p ? p.name : 'встроенный каскад';
+    if (store.cascade) mid = st.activeRelay ? nodeName(st.activeRelay) : 'каскад (авто)';
     const live = liveNodesCount();
     el.className = 'chain' + (on ? ' on' : '');
     el.innerHTML = `<div class="cn"><small>ИСТОЧНИК</small><b>Этот ПК</b></div><div class="link"><i></i></div>
@@ -414,7 +559,7 @@
     $('telemetry').innerHTML = [
       [on ? fmtSpeed(st.down) : '0.0', 'ВНИЗ · Мбит/с', ''],
       [on ? fmtSpeed(st.up) : '0.0', 'ВВЕРХ · Мбит/с', ''],
-      [on && st.ping > 0 ? st.ping + ' мс' : '—', 'ПИНГ', st.ping > 0 && st.ping < 150 ? '' : 'red'],
+      [on && st.ping > 0 ? st.ping + ' мс' : '—', 'ПИНГ', st.ping > 0 && st.ping < 180 ? '' : 'red'],
       [on ? fmtBytes(st.total) : '0 МБ', 'ЗА СЕССИЮ', '']
     ].map((m) => `<div class="metric"><div class="v ${m[2]}">${esc(m[0])}</div><div class="l">${m[1]}</div></div>`).join('');
   }
@@ -422,9 +567,9 @@
   function renderKey() {
     const p = activeProfile();
     if (!p) {
-      $('keyCard').innerHTML = `<div class="empty hud"><h3>Нужен ключ</h3>
-        <p>Скопируйте ссылку hysteria2:// (или vless://, trojan://, vmess://, ss://) и нажмите «Вставить ключ»</p>
-        <button class="btn primary block" data-action="open-add">Вставить ключ</button></div>`;
+      $('keyCard').innerHTML = `<div class="empty hud"><h3>Личный ключ (необязательно)</h3>
+        <p>Можно подключиться сразу через «Каскад» или вставить свой ключ hysteria2://, vless://, trojan://, tuic://</p>
+        <button class="btn primary block" data-action="open-add">Вставить ключ или подписку</button></div>`;
       return;
     }
     $('keyCard').innerHTML = `<div class="card hud"><div class="eyebrow mono">01 · КЛЮЧ</div><div class="row sb"><h3>Ваш сервер</h3>
@@ -498,7 +643,7 @@
   const Net = (function () {
     const cv = $('net'); const ctx = cv.getContext('2d');
     let W = 0; let H = 0; let pts = []; let last = 0; const packets = [];
-    function seed(n) { let s = 7; return () => { s = (s * 16807) % 2147483647; return (s - 1) / 2147483646; }; }
+    function seed() { let s = 7; return () => { s = (s * 16807) % 2147483647; return (s - 1) / 2147483646; }; }
     function resize() {
       const r = cv.getBoundingClientRect(); const dpr = Math.min(2, window.devicePixelRatio || 1);
       W = r.width; H = r.height; cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -545,7 +690,19 @@
   })();
 
   // ---------- модальные окна ----------
-  function openModal(name) { modal = name; if (name === 'nodes') { nodeQuery = ''; nodeFilter = 'all'; showAllDead = false; } renderModal(); }
+  function openModal(name) {
+    modal = name;
+    if (name === 'nodes') { nodeQuery = ''; nodeFilter = 'all'; showAllDead = false; }
+    renderModal();
+    if (name === 'add') {
+      navigator.clipboard.readText().then((t) => {
+        const ki = $('keyInput');
+        if (ki && !ki.value && /(vless|trojan|vmess|ss|hysteria2|hy2|tuic):\/\/|^https?:\/\//i.test(t.trim())) {
+          ki.value = t.trim();
+        }
+      }).catch(() => {});
+    }
+  }
   function closeModal() { modal = null; $('modal').classList.add('hidden'); $('modal').innerHTML = ''; }
   function sheet(title, body, footer) {
     return `<div class="sheet hud" role="dialog" aria-label="${esc(title)}"><header><h2 class="grow">${esc(title)}</h2><button class="btn sm ghost" data-action="close-modal">Закрыть</button></header><div class="body">${body}</div>${footer ? '<footer>' + footer + '</footer>' : ''}</div>`;
@@ -556,10 +713,15 @@
     if (!modal) return;
     const el = $('modal'); el.classList.remove('hidden');
     const keepScroll = el.querySelector('.body') ? el.querySelector('.body').scrollTop : 0;
-    const activeId = document.activeElement && document.activeElement.id;
+    const activeEl = document.activeElement;
+    const activeId = activeEl && activeEl.id;
+    const selStart = activeEl && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+    const selEnd = activeEl && typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
+
     let html = '';
     if (modal === 'add') {
-      html = sheet('Добавить ключ', '<textarea id="keyInput" placeholder="hysteria2://пароль@сервер:443?sni=…#Имя" spellcheck="false"></textarea><div class="hint">Можно вставить несколько ссылок, каждую с новой строки</div>',
+      html = sheet('Добавить ключ или подписку',
+        '<textarea id="keyInput" placeholder="hysteria2://пароль@сервер:443?sni=…#Имя&#10;или https://ссылка-на-подписку" spellcheck="false"></textarea><div class="hint">Поддерживаются ключи (hysteria2, vless, trojan, vmess, ss, tuic) и ссылки на подписки https://</div>',
         '<button class="btn" data-action="paste-key">Вставить из буфера</button><button class="btn primary" data-action="save-key">Сохранить</button>');
     } else if (modal === 'keys') {
       html = sheet('Ключи (' + store.profiles.length + ')', store.profiles.map((p) => `<div class="node ${p.id === store.activeProfileId ? 'sel' : ''}" data-action="pick-key" data-id="${esc(p.id)}"><div class="grow"><div class="nm ell">${esc(p.name)}</div><div class="ad ell">${esc(p.protocol)} · ${esc(p.server)}:${p.port}</div></div><button class="btn sm ghost" data-action="del-key" data-id="${esc(p.id)}" aria-label="Удалить">✕</button></div>`).join('') || '<div class="hint">Ключей пока нет</div>',
@@ -567,7 +729,7 @@
     } else if (modal === 'logs') {
       const body = store.settings.log
         ? '<div class="logbox" id="logbox">' + esc(st.logs.slice(-600).join('\n') || 'Пока пусто') + '</div>'
-        : '<div class="hint">Журнал выключен. Ядро ничего не пишет, приложение ничего не хранит. Включить: Настройки → «Вести журнал».</div>';
+        : '<div class="hint">Журнал выключен. Приложение не записывает события. Включить: Настройки → «Вести журнал».</div>';
       html = sheet('Журнал', body, store.settings.log ? '<button class="btn" data-action="copy-logs">Копировать</button><button class="btn ghost" data-action="clear-logs">Очистить</button>' : '');
     } else if (modal === 'procs') {
       html = sheet('Процессы напрямую', '<div class="hint">Эти программы будут работать без VPN. Укажите имя exe-файла, например Telegram.exe или Steam.exe.</div><input type="text" id="procInput" placeholder="Имя процесса, например Steam.exe" autocomplete="off"><button class="btn primary" data-action="add-proc">Добавить</button><div class="chips">' +
@@ -583,17 +745,23 @@
     const body = el.querySelector('.body'); if (body) body.scrollTop = keepScroll;
     if (modal === 'logs') { const lb = $('logbox'); if (lb && lb.parentElement) lb.parentElement.scrollTop = lb.parentElement.scrollHeight; }
     if (modal === 'add') { const ki = $('keyInput'); if (ki) ki.focus(); }
-    if (modal === 'nodes' && activeId === 'nodeQ') { const q = $('nodeQ'); if (q) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); } }
+    if (modal === 'nodes' && activeId === 'nodeQ') {
+      const q = $('nodeQ');
+      if (q) {
+        q.focus();
+        if (selStart !== null) q.setSelectionRange(selStart, selEnd);
+      }
+    }
   }
 
   function settingsSheet() {
     const s = store.settings;
     const row = (title, hint, control) => `<div class="setrow"><div class="grow"><div class="nm">${title}</div><div class="hint">${hint}</div></div>${control}</div>`;
     const body =
-      row('Вести журнал', 'Выкл: ядро не пишет события, приложение ничего не запоминает', sw(s.log, 'set-log', 'Вести журнал')) +
-      row('Discord через мой ключ', 'В каскаде голос Discord идёт через ваш hysteria2-ключ: узлы белых списков часто не тянут UDP', sw(s.discordOwn, 'set-discord', 'Discord через мой ключ')) +
+      row('Вести журнал', 'Переключается мгновенно без разрыва соединения', sw(s.log, 'set-log', 'Вести журнал')) +
+      row('Discord через мой ключ', 'В каскаде голос и чат Discord идут через ваш личный сервер без разрыва при переключении', sw(s.discordOwn, 'set-discord', 'Discord через мой ключ')) +
       row('Проверять обновления', 'При запуске и раз в 6 часов', sw(s.autoUpdate, 'set-autoupd', 'Проверять обновления')) +
-      `<div class="setrow col"><div class="nm">Токен GitHub</div><div class="hint">Нужен только если подписка или репозиторий с релизами закрыты. Хранится на этом компьютере.</div><input type="text" id="tokenInput" style="-webkit-text-security:disc" placeholder="ghp_…  (необязательно)" value="${esc(s.token)}" autocomplete="off" spellcheck="false"></div>` +
+      `<div class="setrow col"><div class="nm">Токен GitHub</div><div class="hint">Нужен только если подписка или репозиторий с релизами закрыты. Хранится на этом компьютере.</div><input type="password" id="tokenInput" placeholder="ghp_…  (необязательно)" value="${esc(s.token)}" autocomplete="off" spellcheck="false"></div>` +
       `<div class="setrow"><div class="grow"><div class="nm">Версия ${esc(st.version)}</div><div class="hint">${st.update ? 'Доступна ' + esc(st.update.tag) : 'Обновления берутся из Releases репозитория ' + esc(REPO)}</div></div>
         <button class="btn sm" data-action="check-update" ${st.checkingUpdate ? 'disabled' : ''}>${st.checkingUpdate ? 'Проверяю…' : 'Проверить'}</button></div>`;
     return sheet('Настройки', body, '<button class="btn ghost" data-action="open-subs">Подписки…</button><button class="btn primary" data-action="save-settings">Готово</button>');
@@ -647,13 +815,42 @@
     try { const t = await navigator.clipboard.readText(); const ki = $('keyInput'); if (ki && t) ki.value = t; else toast('Буфер обмена пуст'); }
     catch (_) { toast('Нет доступа к буферу: вставьте ссылку вручную (Ctrl+V)'); }
   }
-  function saveKeys() {
+  async function saveKeys() {
     const ki = $('keyInput'); if (!ki) return;
+    const rawLines = ki.value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    const subLines = rawLines.filter((l) => /^https?:\/\/\S+$/i.test(l));
+    const keyLines = rawLines.filter((l) => !/^https?:\/\/\S+$/i.test(l));
+
+    if (!subLines.length && !keyLines.length) { toast('Вставьте ссылку на сервер или подписку'); return; }
+
     try {
-      const list = Core.parseKeys(ki.value);
-      list.forEach((p) => { const dup = store.profiles.findIndex((x) => x.raw === p.raw); if (dup >= 0) store.profiles.splice(dup, 1); store.profiles.push(p); });
-      store.activeProfileId = list[list.length - 1].id; saveSoon();
-      toast('Сохранено ключей: ' + list.length); closeModal(); renderAll(); reconnectIfNeeded();
+      let needReconnect = false;
+      if (keyLines.length) {
+        const list = Core.parseKeys(keyLines.join('\n'));
+        list.forEach((p) => { const dup = store.profiles.findIndex((x) => x.raw === p.raw); if (dup >= 0) store.profiles.splice(dup, 1); store.profiles.push(p); });
+        store.activeProfileId = list[list.length - 1].id;
+        store.cascade = false;
+        needReconnect = true;
+        toast('Сохранено ключей: ' + list.length);
+      }
+      if (subLines.length) {
+        let lastId = store.activeSubId;
+        subLines.forEach((url) => {
+          const existing = store.subs.find((s) => s.url === url);
+          if (existing) { lastId = existing.id; return; }
+          const id = 'sub_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+          store.subs.push({ id, name: url.replace(/^https?:\/\//, '').slice(0, 40), url });
+          lastId = id;
+        });
+        store.activeSubId = lastId;
+        store.cascade = true;
+        closeModal(); renderAll();
+        await updateSubscription(false);
+        await reconnectIfNeeded();
+        return;
+      }
+      saveSoon(); closeModal(); renderAll();
+      if (needReconnect) await reconnectIfNeeded();
     } catch (e) { toast(e.message); }
   }
   function setSetting(key, val) { store.settings[key] = val; saveSoon(); }
@@ -662,24 +859,67 @@
     toggle: () => (st.status === 'CONNECTED' || st.status === 'CONNECTING' ? disconnect() : connect()),
     connect: () => connect(),
     'dismiss-error': () => { st.status = 'DISCONNECTED'; st.error = ''; renderAll(); },
+    'dismiss-warn': () => { st.ownBlockedWarn = false; renderNotices(); },
     'copy-error': () => { navigator.clipboard.writeText(st.error + (st.logs.length ? '\n\n' + st.logs.slice(-40).join('\n') : '')).then(() => toast('Скопировано'), () => toast('Не удалось скопировать')); },
     'open-add': () => openModal('add'), 'open-keys': () => openModal('keys'), 'open-logs': () => openModal('logs'),
     'open-nodes': () => openModal('nodes'), 'open-procs': () => openModal('procs'), 'open-settings': () => openModal('settings'),
     'open-subs': (el, ev) => { ev.preventDefault(); openModal('subs'); },
     'close-modal': () => closeModal(),
     'paste-key': () => pasteKeys(), 'save-key': () => saveKeys(),
-    'pick-key': (el) => { store.activeProfileId = el.dataset.id; saveSoon(); closeModal(); renderAll(); reconnectIfNeeded(); },
-    'del-key': (el, ev) => { ev.stopPropagation(); store.profiles = store.profiles.filter((p) => p.id !== el.dataset.id); if (!store.profiles.find((p) => p.id === store.activeProfileId)) store.activeProfileId = store.profiles[0] ? store.profiles[0].id : ''; saveSoon(); renderModal(); renderAll(); },
+    'pick-key': (el) => { store.activeProfileId = el.dataset.id; store.cascade = false; saveSoon(); closeModal(); renderAll(); reconnectIfNeeded(); },
+    'del-key': (el, ev) => {
+      ev.stopPropagation();
+      store.profiles = store.profiles.filter((p) => p.id !== el.dataset.id);
+      if (!store.profiles.find((p) => p.id === store.activeProfileId)) store.activeProfileId = store.profiles[0] ? store.profiles[0].id : '';
+      saveSoon(); renderModal(); renderAll();
+    },
     'copy-logs': () => { navigator.clipboard.writeText(st.logs.join('\n')).then(() => toast('Журнал скопирован'), () => toast('Не удалось скопировать')); },
     'clear-logs': () => { st.logs = []; renderModal(); },
-    'cascade-on': () => { if (!store.cascade) { store.cascade = true; saveSoon(); renderAll(); reconnectIfNeeded(); } },
-    'cascade-off': () => { if (store.cascade) { store.cascade = false; saveSoon(); renderAll(); reconnectIfNeeded(); } },
+
+    // Мгновенные переключатели без разрыва VPN:
+    'cascade-on': async () => {
+      if (store.cascade) return;
+      store.cascade = true; st.ownBlockedWarn = false; saveSoon(); renderAll();
+      if (st.status === 'CONNECTED') {
+        if (st.hasNodesInCore) {
+          await syncHotSelectors();
+          testNodes('fast');
+        } else {
+          await reconnectIfNeeded();
+        }
+      }
+    },
+    'cascade-off': async () => {
+      if (!store.cascade) return;
+      if (!activeProfile()) { toast('Сначала добавьте свой ключ или используйте каскад'); return; }
+      store.cascade = false; saveSoon(); renderAll();
+      if (st.status === 'CONNECTED') {
+        if (st.hasOwnInCore) await syncHotSelectors();
+        else await reconnectIfNeeded();
+      }
+    },
+    'toggle-ru': async () => {
+      store.ruSplit = !store.ruSplit; saveSoon(); renderRu();
+      await syncHotSelectors();
+    },
+    'set-log': () => {
+      setSetting('log', !store.settings.log);
+      if (!store.settings.log) st.logs = [];
+      renderModal();
+    },
+    'set-discord': async () => {
+      setSetting('discordOwn', !store.settings.discordOwn);
+      renderModal();
+      await syncHotSelectors();
+    },
+    'set-autoupd': () => { setSetting('autoUpdate', !store.settings.autoUpdate); renderModal(); },
+
     'update-sub': () => updateSubscription(false).then(() => reconnectIfNeeded()).catch(() => {}),
     'test-nodes': () => testNodes('all'),
     'pick-node': (el) => selectNode(el.dataset.tag),
     'node-filter': (el) => { nodeFilter = el.dataset.f; renderModal(); },
     'show-dead': () => { showAllDead = true; renderModal(); },
-    'pick-sub': (el) => { store.activeSubId = el.dataset.id; store.nodes = []; store.liveTags = []; st.delays = {}; store.lastSubUpdate = 0; saveSoon(); renderAll(); updateSubscription(false).then(() => reconnectIfNeeded()).catch(() => {}); },
+    'pick-sub': (el) => { store.activeSubId = el.dataset.id; store.nodes = []; store.liveFps = []; st.delays = {}; store.lastSubUpdate = 0; saveSoon(); renderAll(); updateSubscription(false).then(() => reconnectIfNeeded()).catch(() => {}); },
     'del-sub': (el, ev) => { ev.stopPropagation(); store.subs = store.subs.filter((s) => s.id !== el.dataset.id); if (store.activeSubId === el.dataset.id) store.activeSubId = BUILTIN_ID; saveSoon(); renderModal(); renderCascade(); },
     'add-sub': () => {
       const url = ($('subUrl').value || '').trim(); const name = ($('subName').value || '').trim();
@@ -688,7 +928,6 @@
       store.subs.push({ id, name: name || url.replace(/^https?:\/\//, '').slice(0, 40), url });
       saveSoon(); renderModal(); toast('Подписка добавлена: выберите её в списке');
     },
-    'toggle-ru': () => { store.ruSplit = !store.ruSplit; saveSoon(); renderRu(); reconnectIfNeeded(); },
     'update-rules': async () => {
       st.updatingRules = true; renderRu();
       try { st.rulesPresent = await invoke('ensure_rules', { force: true }); toast('Базы РФ обновлены (' + st.rulesPresent.length + ' из 3)'); await reconnectIfNeeded(); }
@@ -696,16 +935,14 @@
       st.updatingRules = false; renderRu();
     },
     'add-proc': () => {
-      const i = $('procInput'); const v = i ? i.value.trim() : '';
+      const i = $('procInput'); let v = i ? i.value.trim() : '';
       if (!v) return;
-      if (!/^[^\\/:*?"<>|]+$/.test(v)) { toast('Укажите только имя файла, без пути'); return; }
-      if (!store.procBypass.includes(v)) store.procBypass.push(v);
+      if (!/^[^\\/:*?"<>|]+$/.test(v) || v === '.' || v === '..') { toast('Укажите только имя файла, без пути'); return; }
+      if (!/\.[a-z0-9]+$/i.test(v)) v += '.exe';
+      if (!store.procBypass.some((x) => x.toLowerCase() === v.toLowerCase())) store.procBypass.push(v);
       saveSoon(); renderModal(); renderRu(); reconnectIfNeeded();
     },
     'del-proc': (el) => { store.procBypass = store.procBypass.filter((n) => n !== el.dataset.name); saveSoon(); renderModal(); renderRu(); reconnectIfNeeded(); },
-    'set-log': () => { setSetting('log', !store.settings.log); if (!store.settings.log) st.logs = []; renderModal(); reconnectIfNeeded(); },
-    'set-discord': () => { setSetting('discordOwn', !store.settings.discordOwn); renderModal(); reconnectIfNeeded(); },
-    'set-autoupd': () => { setSetting('autoUpdate', !store.settings.autoUpdate); renderModal(); },
     'save-settings': () => { const t = $('tokenInput'); if (t) setSetting('token', t.value.trim()); closeModal(); },
     'check-update': () => { const t = $('tokenInput'); if (t) store.settings.token = t.value.trim(); checkUpdate(true); },
     'install-update': () => installUpdate()
@@ -723,14 +960,14 @@
   // ---------- старт ----------
   async function init() {
     await loadStore();
-    try { st.paths = await invoke('paths'); } catch (e) { st.paths = { data: '', rules: '' }; }
+    try { st.paths = await invoke('paths'); } catch (_) { st.paths = { data: '', rules: '' }; }
     try { st.version = await T.app.getVersion(); } catch (_) { /* версия неизвестна */ }
     await listen('core-log', (e) => log(e.payload));
     await listen('core-exit', (e) => {
       if (userStopped) return;
       if (st.status === 'CONNECTED' || st.status === 'CONNECTING') {
         stopPollers(); st.status = 'ERROR';
-        st.error = 'Ядро остановилось (код ' + e.payload + ').' + (st.logs.length ? '\n' + st.logs.slice(-8).join('\n') : '\nЖурнал выключен: включите его в настройках, чтобы увидеть причину.');
+        st.error = 'Ядро остановилось (код ' + e.payload + ').' + (st.logs.length ? '\n' + st.logs.slice(-8).join('\n') : '\nВключите журнал в настройках, чтобы увидеть причину.');
         renderAll();
       }
     });
@@ -738,7 +975,14 @@
     setInterval(() => { const c = $('clock'); if (c && st.since) c.textContent = fmtClock(Date.now() - st.since); }, 1000);
     renderAll();
     log('BrokeSec Desktop ' + st.version + ' запущен');
-    if (store.settings.autoUpdate) { setTimeout(() => checkUpdate(false), 4000); setInterval(() => { if (store.settings.autoUpdate) checkUpdate(false); }, 6 * 3600 * 1000); }
+
+    // Фоновая инициализация баз РФ при запуске без блокировки UI
+    invoke('ensure_rules', { force: false }).then((r) => { st.rulesPresent = r || []; }).catch(() => {});
+
+    if (store.settings.autoUpdate) {
+      setTimeout(() => checkUpdate(false), 4000);
+      setInterval(() => { if (store.settings.autoUpdate) checkUpdate(false); }, 6 * 3600 * 1000);
+    }
   }
   init();
 })();
