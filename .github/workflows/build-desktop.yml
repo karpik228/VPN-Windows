@@ -34,7 +34,6 @@ jobs:
           $sbUrl = "https://github.com/SagerNet/sing-box/releases/download/v1.11.4/sing-box-1.11.4-windows-amd64.zip"
           Invoke-WebRequest -Uri $sbUrl -OutFile sb.zip
           $sbHash = (Get-FileHash sb.zip -Algorithm SHA256).Hash
-          Write-Host "sing-box SHA256: $sbHash"
           if ($sbHash -ne "8A681DBD6FA84F03D41E9E8637A8FF4DF3D1D209556585EBF004B48325F9D70E") {
             throw "Unexpected sing-box.zip SHA256: $sbHash"
           }
@@ -44,7 +43,6 @@ jobs:
           $wtUrl = "https://www.wintun.net/builds/wintun-0.14.1.zip"
           Invoke-WebRequest -Uri $wtUrl -OutFile wintun.zip
           $wtHash = (Get-FileHash wintun.zip -Algorithm SHA256).Hash
-          Write-Host "wintun SHA256: $wtHash"
           if ($wtHash -ne "07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51") {
             throw "Unexpected wintun.zip SHA256: $wtHash"
           }
@@ -55,7 +53,6 @@ jobs:
           if ($sig.Status -ne 'Valid') {
             throw "Invalid wintun.dll signature: $($sig.Status)"
           }
-          Get-ChildItem src-tauri/bin
 
       - name: Set app version
         shell: pwsh
