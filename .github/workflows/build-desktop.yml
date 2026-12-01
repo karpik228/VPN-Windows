@@ -78,13 +78,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $tag = "v${{ env.APP_VER }}"
           $exe = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
           if (-not $exe) {
             throw "NSIS installer not found in src-tauri/target/release/bundle/nsis/"
           }
-          gh release create "v${{ env.APP_VER }}" $exe.FullName `
-            --repo "${{ github.repository }}" `
-            --target "${{ github.sha }}" `
-            --title "BrokeSec Desktop v${{ env.APP_VER }}" `
-            --notes "Установщик для Windows 10/11 x64 (запуск от имени администратора)." `
-            --clobber
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          gh release view $tag --repo "${{ github.repository }}" *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          if ($exists) {
+            gh release upload $tag $exe.FullName --repo "${{ github.repository }}" --clobber
+            gh release edit $tag `
+              --repo "${{ github.repository }}" `
+              --title "BrokeSec Desktop $tag" `
+              --notes "Установщик для Windows 10/11 x64 (запуск от имени администратора)."
+          } else {
+            gh release create $tag $exe.FullName `
+              --repo "${{ github.repository }}" `
+              --target "${{ github.sha }}" `
+              --title "BrokeSec Desktop $tag" `
+              --notes "Установщик для Windows 10/11 x64 (запуск от имени администратора)."
+          }
