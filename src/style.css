@@ -20,10 +20,13 @@ button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px soli
 
 /* header */
 .top{display:flex;align-items:center;gap:12px}
-.logo{width:44px;height:44px;border-radius:12px;box-shadow:0 0 18px rgba(255,30,60,.35)}
+.logo{width:36px;height:36px;border-radius:9px;box-shadow:0 0 14px rgba(255,30,60,.28)}
 .ttl{flex:1;min-width:0}
-.glitch{font-family:'Russo One',sans-serif;font-size:22px;letter-spacing:.03em;position:relative;text-shadow:2px 0 var(--red),-2px 0 #fff;animation:glitch 5s infinite}
-.sub{font-size:10px;color:var(--t3);letter-spacing:.14em;margin-top:2px}
+.glitch{font-family:'Russo One',sans-serif;font-size:20px;line-height:1.1;letter-spacing:.08em;color:#f4f4f4;position:relative;display:inline-block;text-shadow:none;animation:none}
+.glitch::before,.glitch::after{content:attr(data-text);position:absolute;left:0;top:0;width:100%;white-space:nowrap;opacity:0;pointer-events:none}
+.glitch::before{color:var(--red);mix-blend-mode:screen}
+.glitch::after{color:#19e3ff;mix-blend-mode:screen}
+.sub{font-size:9px;color:var(--t3);letter-spacing:.2em;margin-top:3px;opacity:.8}
 .icon-btn{width:40px;height:40px;border-radius:50%;border:1px solid var(--bd2);background:var(--chip);display:flex;align-items:center;justify-content:center;padding:0}
 .icon-btn:hover{border-color:var(--red)}
 
@@ -167,7 +170,6 @@ input:focus,textarea:focus{border-color:var(--red)}
 @keyframes stamp{from{transform:rotate(-12deg) scale(2);opacity:0}to{transform:rotate(-12deg) scale(1);opacity:.9}}
 @keyframes drift1{0%,100%{transform:translate(0,0)}50%{transform:translate(14px,10px)}}
 @keyframes drift2{0%,100%{transform:translate(0,0)}50%{transform:translate(-12px,8px)}}
-@keyframes glitch{0%,92%,100%{transform:translate(0)}94%{transform:translate(-3px,1px)}97%{transform:translate(3px,-1px)}}
 
 /* ===== desktop layout ===== */
 .app{position:relative;height:100vh;display:flex;flex-direction:column;padding:14px 18px 16px;gap:14px}
@@ -309,8 +311,6 @@ button:active:not([disabled]){transform:scale(.96)}
 @keyframes fillbar{from{transform:scaleX(0)}to{transform:scaleX(1)}}
 
 /* заголовок: глитч при отключении */
-.glitch.hit{animation:glitchhit .55s steps(2,end)}
-@keyframes glitchhit{0%{transform:translate(0)}20%{transform:translate(-4px,1px);text-shadow:-4px 0 var(--red),4px 0 #fff}40%{transform:translate(4px,-2px)}60%{transform:translate(-2px,2px);opacity:.7}80%{transform:translate(2px,0)}100%{transform:none}}
 
 /* кнопка питания: прогресс, всплеск, рябь */
 .prog{position:absolute;inset:0;width:100%;height:100%;transform:rotate(-90deg);pointer-events:none;opacity:0;transition:opacity .35s}
@@ -380,3 +380,11 @@ button:active:not([disabled]){transform:scale(.96)}
 .ipv{display:flex;align-items:center;gap:8px;white-space:nowrap;min-width:0}
 .ipv .cc{margin-left:0;flex:none}
 .ipv em{margin-left:0;min-width:0}
+
+/* глитч-заголовок: чистый текст, короткие вспышки со сдвигом каналов и срезами */
+.glitch.hit{animation:gMain .46s steps(1,end)}
+.glitch.hit::before{animation:gA .46s steps(1,end)}
+.glitch.hit::after{animation:gB .46s steps(1,end)}
+@keyframes gMain{0%{transform:translate(0)}12%{transform:translate(-2px,0) skewX(-6deg)}28%{transform:translate(2px,0)}44%{transform:translate(-1px,0) skewX(5deg)}62%{transform:translate(1px,0)}80%{transform:none}100%{transform:none}}
+@keyframes gA{0%{opacity:1;clip-path:inset(8% 0 62% 0);transform:translate(-4px,0)}16%{clip-path:inset(58% 0 12% 0);transform:translate(3px,0)}32%{clip-path:inset(32% 0 38% 0);transform:translate(-3px,0)}48%{clip-path:inset(0 0 84% 0);transform:translate(5px,0)}64%{clip-path:inset(72% 0 4% 0);transform:translate(-5px,0)}82%{clip-path:inset(18% 0 56% 0);transform:translate(2px,0)}100%{opacity:0;clip-path:inset(0);transform:none}}
+@keyframes gB{0%{opacity:1;clip-path:inset(60% 0 10% 0);transform:translate(4px,0)}18%{clip-path:inset(6% 0 70% 0);transform:translate(-3px,0)}34%{clip-path:inset(46% 0 30% 0);transform:translate(4px,0)}50%{clip-path:inset(80% 0 0 0);transform:translate(-4px,0)}68%{clip-path:inset(22% 0 50% 0);transform:translate(3px,0)}84%{clip-path:inset(40% 0 34% 0);transform:translate(-2px,0)}100%{opacity:0;clip-path:inset(0);transform:none}}
