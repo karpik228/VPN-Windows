@@ -442,7 +442,7 @@
       },
       inbounds: [{
         type: 'tun', tag: 'tun-in', address: ['172.19.0.1/30'], mtu: useCascade ? 1280 : 9000,
-        auto_route: true, strict_route: true, stack: 'mixed', sniff: true, sniff_override_destination: false
+        auto_route: true, strict_route: true, stack: 'gvisor', sniff: true, sniff_override_destination: false
       }],
       outbounds,
       route
