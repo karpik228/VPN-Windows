@@ -9,12 +9,13 @@
   const MAX_PARSED_NODES = 3000;
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const DISCORD_DOMAINS = ['discord.com', 'discord.gg', 'discord.media', 'discordapp.com', 'discordapp.net', 'discordcdn.com', 'discordstatic.com', 'discord.gift', 'discord.new', 'discordstatus.com'];
+  const SPEEDTEST_DOMAINS = ['speedtest.net', 'ooklaserver.net', 'cdnst.net'];
   const TCP_DIALER_TYPES = new Set(['vless', 'trojan', 'vmess', 'shadowsocks', 'ss', 'anytls', 'socks']);
   const VALID_UTLS = new Set(['chrome', 'firefox', 'safari', 'ios', 'android', 'edge', '360', 'qq', 'random', 'randomized']);
   const VALID_PACKET_ENC = new Set(['', 'xudp', 'packetaddr']);
   const VALID_ALPN = new Set(['h2', 'http/1.1', 'h3']);
   const VALID_VMESS_SEC = new Set(['auto', 'none', 'zero', 'aes-128-gcm', 'chacha20-poly1305']);
-  const UNSUPPORTED_TRANSPORTS = new Set(['kcp', 'mkcp', 'quic', 'domainsocket', 'ds']);
+  const UNSUPPORTED_TRANSPORTS = new Set(['kcp', 'mkcp', 'quic', 'domainsocket', 'ds', 'xhttp', 'splithttp']);
   const VALID_SS_METHODS = new Set([
     'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305', 'xchacha20-ietf-poly1305',
     '2022-blake3-aes-128-gcm', '2022-blake3-aes-256-gcm', '2022-blake3-chacha20-poly1305',
@@ -77,7 +78,7 @@
     const uniq = [...new Set(parsed)];
     if (uniq.length) return uniq;
     if (net === 'ws' || net === 'httpupgrade') return ['http/1.1'];
-    if (['grpc', 'http', 'h2', 'xhttp', 'splithttp'].includes(net)) return ['h2'];
+    if (['grpc', 'http', 'h2'].includes(net)) return ['h2'];
     return [];
   }
   function validRealityKey(pbk) {
@@ -117,7 +118,7 @@
       out.transport = tr;
     } else if (type === 'grpc') {
       out.transport = { type: 'grpc', service_name: (params.servicename && params.servicename.trim()) || rawPath.replace(/^\/+/, '') };
-    } else if (type === 'httpupgrade' || type === 'xhttp' || type === 'splithttp') {
+    } else if (type === 'httpupgrade') {
       out.transport = { type: 'httpupgrade', host: hostHeader, path: rawPath };
     } else if (type === 'http' || type === 'h2') {
       out.transport = { type: 'http', host: [hostHeader], path: rawPath };
@@ -261,9 +262,7 @@
     const up = parseInt(String(p.upmbps || p.up || '').replace(/\D/g, '').slice(0, 5), 10) || 100;
     const down = parseInt(String(p.downmbps || p.down || '').replace(/\D/g, '').slice(0, 5), 10) || 100;
     const tag = 'relay-' + idx;
-    const out = { type: 'hysteria2', tag, server, server_port: port, password };
-    if (up !== 100) out.up_mbps = up;
-    if (down !== 100) out.down_mbps = down;
+    const out = { type: 'hysteria2', tag, server, server_port: port, password, up_mbps: up, down_mbps: down };
     if (obfsType && obfsPass) out.obfs = { type: obfsType, password: obfsPass };
     out.tls = { enabled: true, server_name: sni, insecure, alpn: ['h3'] };
     const name = safeDecode(u.hash.replace(/^#/, '')).trim() || server + ':' + port;
@@ -353,14 +352,18 @@
   // opts: { profile, nodes, cascade, ruSplit, selectedRelay, preferredTags, rulesDir, rules:[имена файлов],
   //         procBypass:[], secret, directDns }
   function buildConfig(opts) {
-    const o = Object.assign({ cascade: false, ruSplit: true, selectedRelay: 'auto', preferredTags: [], rules: [], procBypass: [], nodes: [], directDns: '77.88.8.8', logLevel: 'warn', discordOwn: false, tunStack: 'gvisor' }, opts);
+    const o = Object.assign({ cascade: false, ruSplit: true, selectedRelay: 'auto', preferredTags: [], rules: [], procBypass: [], nodes: [], directDns: '77.88.8.8', logLevel: 'warn', discordOwn: true }, opts);
     const useCascade = o.cascade && o.nodes.length > 0;
     const has = (f) => o.rules.includes(f);
     const hasAds = has('geosite-ads.srs');
     const hasRu = o.ruSplit && has('geosite-ru.srs') && has('geoip-ru.srs');
     const rsPath = (f) => (o.rulesDir + '/' + f).replace(/\\/g, '/');
 
-    const dnsRules = [{ outbound: ['any'], server: 'dns-direct' }, { domain_suffix: DISCORD_DOMAINS, server: 'dns-remote' }];
+    const dnsRules = [
+      { outbound: ['any'], server: 'dns-direct' },
+      { domain_suffix: DISCORD_DOMAINS, server: 'dns-remote' },
+      { domain_suffix: SPEEDTEST_DOMAINS, server: 'dns-remote' }
+    ];
     if (hasAds) dnsRules.push({ rule_set: ['geosite-ads'], server: 'dns-block' });
     if (o.ruSplit) {
       dnsRules.push({ domain_suffix: ['oskolkikbg.ru'], server: 'dns-remote' });
@@ -392,9 +395,12 @@
       outbounds.push(out);
     }
     // Discord: голос идёт по UDP, а узлы белых списков (vless/trojan) UDP часто не тянут.
-    // В каскаде Discord пускаем через собственный ключ, если он есть и умеет UDP (hysteria2/tuic).
+    // В каскаде Discord пускаем через собственный ключ, если он есть и умеет UDP (hysteria2/tuic/vless+vision).
     const ownOut = o.profile && o.profile.out ? JSON.parse(JSON.stringify(o.profile.out)) : null;
-    const udpCapable = ownOut && /^(hysteria2?|tuic)$/i.test(String(ownOut.type));
+    const udpCapable = ownOut && (
+      /^(hysteria2?|tuic)$/i.test(String(ownOut.type)) ||
+      (String(ownOut.type).toLowerCase() === 'vless' && isVision(o.profile))
+    );
     const discordOwn = useCascade && o.discordOwn && udpCapable;
     if (discordOwn) { ownOut.tag = 'own'; delete ownOut.domain_resolver; delete ownOut.detour; outbounds.push(ownOut); }
     outbounds.push({ type: 'direct', tag: 'direct' }, { type: 'block', tag: 'block' }, { type: 'dns', tag: 'dns-out' });
@@ -404,10 +410,12 @@
       { ip_is_private: true, outbound: 'direct' }
     ];
     if (o.procBypass.length) routeRules.push({ process_name: o.procBypass, outbound: 'direct' });
+    routeRules.push({ domain_suffix: SPEEDTEST_DOMAINS, outbound: 'proxy' });
     if (hasAds) routeRules.push({ rule_set: ['geosite-ads'], outbound: 'block' });
     const discordOut = discordOwn ? 'own' : 'proxy';
     routeRules.push({ domain_suffix: DISCORD_DOMAINS, outbound: discordOut });
     routeRules.push({ process_name: ['Discord.exe', 'DiscordPTB.exe', 'DiscordCanary.exe'], outbound: discordOut });
+    if (useCascade) routeRules.push({ protocol: 'quic', outbound: 'block' });
     if (o.ruSplit) {
       routeRules.push({ domain_suffix: ['oskolkikbg.ru'], outbound: 'proxy' });
       if (hasRu) routeRules.push({ rule_set: ['geosite-ru', 'geoip-ru'], outbound: 'direct' });
@@ -433,8 +441,8 @@
         rules: dnsRules, final: 'dns-remote', strategy: 'ipv4_only'
       },
       inbounds: [{
-        type: 'tun', tag: 'tun-in', address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'], mtu: useCascade ? 1280 : 1400,
-        auto_route: true, strict_route: true, stack: ['gvisor', 'mixed', 'system'].includes(o.tunStack) ? o.tunStack : 'gvisor', endpoint_independent_nat: useCascade, sniff: true, sniff_override_destination: false
+        type: 'tun', tag: 'tun-in', address: ['172.19.0.1/30'], mtu: useCascade ? 1280 : 9000,
+        auto_route: true, strict_route: true, stack: 'mixed', sniff: true, sniff_override_destination: false
       }],
       outbounds,
       route
