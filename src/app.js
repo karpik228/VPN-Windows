@@ -19,7 +19,7 @@
   const STEPS = ['Проверяю базы маршрутов', 'Загружаю узлы', 'Собираю туннель', 'Запускаю ядро', 'Проверяю связь'];
 
   // ---------- состояние ----------
-  const DEFAULTS = { logLevel: 'warn', discordOwn: true, autoUpdate: true, token: '', connectOnStart: false, closeToTray: true, autoReconnect: true, smartFallback: true, showIp: true };
+  const DEFAULTS = { logLevel: 'warn', discordOwn: false, tunStack: 'gvisor', autoUpdate: true, token: '', connectOnStart: false, closeToTray: true, autoReconnect: true, smartFallback: true, showIp: true };
   const store = {
     profiles: [], activeProfileId: '',
     subs: [], activeSubId: BUILTIN_ID,
@@ -97,6 +97,8 @@
     if (!Array.isArray(store.procBypass)) store.procBypass = [];
     if (!Array.isArray(store.liveTags)) store.liveTags = [];
     if (!['off', 'warn', 'info'].includes(store.settings.logLevel)) store.settings.logLevel = 'warn';
+    if (!store.settings.dOwnMigrated) { store.settings.discordOwn = false; store.settings.dOwnMigrated = true; }
+    if (!['gvisor', 'mixed', 'system'].includes(store.settings.tunStack)) store.settings.tunStack = 'gvisor';
   }
   function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNow, 600); }
   async function saveNow() {
@@ -226,7 +228,7 @@
         selectedRelay: store.selectedRelay, preferredTags: store.liveTags,
         rulesDir: st.paths.rules, rules: st.rulesPresent,
         procBypass: store.procBypass, secret: st.secret,
-        logLevel: store.settings.logLevel, discordOwn: store.settings.discordOwn && !st.forceCascade
+        logLevel: store.settings.logLevel, discordOwn: store.settings.discordOwn && !st.forceCascade, tunStack: store.settings.tunStack
       });
       st.coreTags = c.outbounds.filter((o) => !special.has(o.tag)).map((o) => o.tag);
       return c;
@@ -248,6 +250,12 @@
       if (badTag && st.coreTags.includes(badTag) && dropped < 6) {
         dropped++; store.nodes = store.nodes.filter((n) => n.tag !== badTag); store.liveTags = store.liveTags.filter((t) => t !== badTag); saveSoon();
         log('Узел отвергнут ядром и удалён из списка: ' + nodeName(badTag));
+        continue;
+      }
+      if (store.settings.tunStack !== 'gvisor' && /windows firewall|starting tun stack/i.test(st.coreTail.join('\n'))) {
+        store.settings.tunStack = 'gvisor'; saveSoon();
+        st.notice = { text: 'Этот стек не запускается на вашей Windows (брандмауэр). Вернул «Стандарт».', ok: false }; renderNotices();
+        log('Стек сети не запустился, возвращён gvisor');
         continue;
       }
       if (attempt === 0) { log('Ядро не ответило, пробую ещё раз'); continue; }
@@ -571,6 +579,17 @@
     const b = document.createElement('span'); b.className = 'burst ' + kind; w.appendChild(b); setTimeout(() => b.remove(), 1100);
   }
   function glitchTitle() { const g = document.querySelector('.top .glitch'); if (!g) return; g.classList.remove('hit'); void g.offsetWidth; g.classList.add('hit'); }
+  // случайные короткие вспышки заголовка, как в мобильной версии
+  (function glitchLoop() {
+    const next = 2600 + Math.random() * 4200;
+    setTimeout(() => {
+      if (!document.hidden && !(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+        document.querySelectorAll('.glitch').forEach((g) => { g.classList.remove('hit'); void g.offsetWidth; g.classList.add('hit'); });
+        if (Math.random() < 0.35) setTimeout(() => document.querySelectorAll('.glitch').forEach((g) => { g.classList.remove('hit'); void g.offsetWidth; g.classList.add('hit'); }), 620);
+      }
+      glitchLoop();
+    }, next);
+  })();
 
   function renderChain() {
     const el = $('chain'); if (!el) return;
@@ -825,7 +844,8 @@
       '<div class="sect">СЕТЬ</div>' +
       row('Автопереподключение', 'Если ядро упало, оно поднимется само', sw(s.autoReconnect, 'set-autoreconnect', 'Автопереподключение')) +
       row('Умный резерв', 'Свой сервер молчит: сам переходит на каскад', sw(s.smartFallback, 'set-fallback', 'Умный резерв')) +
-      row('Discord через мой ключ', 'В каскаде голос Discord идёт через ваш hysteria2-ключ: узлы белых списков часто не тянут UDP', sw(s.discordOwn, 'set-discord', 'Discord через мой ключ')) +
+      row('Discord через мой ключ', 'Только если ваш сервер доступен и во время белых списков. Обычно оставьте выключенным', sw(s.discordOwn, 'set-discord', 'Discord через мой ключ')) +
+      `<div class="setrow col"><div><div class="nm">Стек сети</div><div class="hint">Если голос в Discord или игры глючат, попробуйте «Смешанный»</div></div>${seg(3, ['gvisor','mixed','system'].indexOf(s.tunStack), ['gvisor','mixed','system'].map((v, i) => `<button class="${s.tunStack === v ? 'on' : ''}" data-action="set-stack" data-v="${v}">${['Стандарт','Смешанный','Системный'][i]}</button>`).join(''))}</div>` +
       '<div class="sect">ПРИВАТНОСТЬ</div>' +
       `<div class="setrow col"><div><div class="nm">Журнал</div><div class="hint">Выкл: ядро ничего не пишет, приложение ничего не хранит</div></div>${seg(3, lv, `<button class="${lv === 0 ? 'on' : ''}" data-action="set-loglevel" data-v="off">Выкл</button><button class="${lv === 1 ? 'on' : ''}" data-action="set-loglevel" data-v="warn">Ошибки</button><button class="${lv === 2 ? 'on' : ''}" data-action="set-loglevel" data-v="info">Подробно</button>`)}</div>` +
       row('Показывать мой IP и страну', 'Адрес запрашивается у ipwho.is (до и после подключения)', sw(s.showIp, 'set-showip', 'Показывать IP')) +
@@ -953,6 +973,7 @@
     },
     'del-proc': (el) => { store.procBypass = store.procBypass.filter((n) => n !== el.dataset.name); saveSoon(); renderModal(); renderRu(); reconnectIfNeeded(); },
     'set-loglevel': (el) => { setSetting('logLevel', el.dataset.v); if (el.dataset.v === 'off') st.logs = []; renderModal(); reconnectIfNeeded(); },
+    'set-stack': (el) => { setSetting('tunStack', el.dataset.v); renderModal(); reconnectIfNeeded(); },
     'set-discord': () => { setSetting('discordOwn', !store.settings.discordOwn); renderModal(); reconnectIfNeeded(); },
     'set-autoupd': () => { setSetting('autoUpdate', !store.settings.autoUpdate); renderModal(); },
     'set-conn-start': () => { setSetting('connectOnStart', !store.settings.connectOnStart); renderModal(); },
