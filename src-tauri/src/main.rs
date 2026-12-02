@@ -21,7 +21,7 @@ const TASK_NAME: &str = "BrokeSec Autostart";
 /// Репозиторий, из которого разрешено ставить обновления.
 const UPDATE_REPO: &str = "karpik228/VPN-Windows";
 /// Открытый ключ ed25519, которым подписываются установщики (приватная часть хранится только в секрете GitHub).
-const UPDATE_PUBKEY_HEX: &str = "b04f3d486189e87cf2297c3fac6200b50b62c07179b0ae5b18c9e9c9a888b5ab";
+const UPDATE_PUBKEY_HEX: &str = "e526278a8b1a8b55fdae95fa5966bef7d2a634b5fcd99be98a2dd530d1bf9b75";
 
 #[derive(Default)]
 struct CoreState {
@@ -837,7 +837,7 @@ mod tests {
 
     #[test]
     fn signature_roundtrip() {
-        let sig = "58c85d294f000548fbeecf77f30e1b85489406d36b1a0390a3595a60fcb72699b0816c83e13c0a451eb189e59bd2e396f17cb508bee571639462da54e58f2003";
+        let sig = "d543e94ecdcc648768bb02161a742d1c29c8c7742923b641253fe71f99c86f922a2da821844b3bb0a9a6eb64b07d081a9ee112206daf8e4f744adb74a0d8f40f";
         assert!(verify_signature(b"brokesec-test", sig).is_ok());
         assert!(verify_signature(b"brokesec-tesT", sig).is_err());
         assert!(verify_signature(b"brokesec-test", "00").is_err());
