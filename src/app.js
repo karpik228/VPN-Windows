@@ -19,7 +19,7 @@
   const STEPS = ['Проверяю базы маршрутов', 'Загружаю узлы', 'Собираю туннель', 'Запускаю ядро', 'Проверяю связь'];
 
   // ---------- состояние ----------
-  const DEFAULTS = { logLevel: 'warn', discordOwn: false, tunStack: 'gvisor', autoUpdate: true, token: '', connectOnStart: false, closeToTray: true, autoReconnect: true, smartFallback: true, showIp: true };
+  const DEFAULTS = { logLevel: 'warn', discordOwn: false, tunStack: 'gvisor', autoUpdate: true, token: '', connectOnStart: false, closeToTray: true, autoReconnect: true, smartFallback: true, showIp: true, sendStatus: true };
   const store = {
     profiles: [], activeProfileId: '',
     subs: [], activeSubId: BUILTIN_ID,
@@ -37,7 +37,7 @@
     forceCascade: false, autostart: false, realIp: null, vpnIp: null, ipLoading: false, confirmReset: false
   };
   let userStopped = false; let connecting = false; let resetting = false;
-  let pollTimer = null; let pingTimer = null; let saveTimer = null;
+  let pollTimer = null; let pingTimer = null; let statusTimer = null; let saveTimer = null;
   let lastTotals = null; const seenConn = new Map();
   let modal = null; let lastModal = null; let nodeQuery = ''; let nodeFilter = 'all'; let showAllDead = false;
   let pendingTraffic = 0; let pingFails = 0; let recovering = false; let lastRecover = 0;
@@ -325,9 +325,39 @@
     stopPollers();
     pollTimer = setInterval(pollOnce, 1500);
     pingTimer = setInterval(pingOnce, 10000);
+    statusTimer = setInterval(sendStatus, 45000);
     setTimeout(pingOnce, 1500);
+    setTimeout(sendStatus, 2500);
   }
-  function stopPollers() { clearInterval(pollTimer); clearInterval(pingTimer); pollTimer = pingTimer = null; }
+  function stopPollers() { clearInterval(pollTimer); clearInterval(pingTimer); clearInterval(statusTimer); pollTimer = pingTimer = statusTimer = null; }
+
+  // Статус клиента для панели владельца (как в мобильной версии): режим, тип сети, версия, узел.
+  // Пароль уходит только для ключей собственного сервера oskolkikbg.ru, чужие ключи ничего не отправляют.
+  let netKind = 'unknown'; let netKindAt = 0; let lastStatusRelay = '';
+  async function sendStatus() {
+    if (st.status !== 'CONNECTED' || store.settings.sendStatus === false) return;
+    const p = activeProfile();
+    if (!p || !p.out || p.out.type !== 'hysteria2' || !p.out.password) return;
+    if (!/(^|\.)oskolkikbg\.ru$/i.test(String(p.server || ''))) return;
+    if (Date.now() - netKindAt > 40000) {
+      try { netKind = await invoke('net_type'); } catch (_) { netKind = 'unknown'; }
+      netKindAt = Date.now();
+    }
+    const cascade = effCascade();
+    const relay = cascade ? (st.activeRelay ? nodeName(st.activeRelay) : '') : (p.name || '');
+    lastStatusRelay = st.activeRelay;
+    const build = String(st.version || '').split('.')[2];
+    const base = String(st.version || '').split('.').slice(0, 2).join('.');
+    const payload = {
+      password: p.out.password,
+      mode: cascade ? 'cascade_bs' : 'direct',
+      network: netKind,
+      client_version: 'BrokeSec Desktop ' + (base || st.version) + (build ? ' (#' + build + ')' : ''),
+      relay: String(relay).replace(/ \(БС\)$/, '').trim(),
+      platform: 'windows'
+    };
+    try { await invoke('send_telemetry', { payload: JSON.stringify(payload) }); } catch (_) { /* панель недоступна: не критично */ }
+  }
   let polling = false; let tick = 0;
   async function pollOnce() {
     if (polling || st.status !== 'CONNECTED') return;
@@ -393,8 +423,10 @@
       const r = await clash('GET', '/proxies/proxy', null, 3000);
       let now = r.json && r.json.now;
       if (now === Core.AUTO_TAG) { const a = await clash('GET', '/proxies/' + Core.AUTO_TAG, null, 3000); now = a.json && a.json.now; }
+      const changed = (now || '') !== st.activeRelay;
       st.activeRelay = now || '';
       renderChain();
+      if (changed && st.status === 'CONNECTED') sendStatus();
     } catch (_) { /* не критично */ }
   }
 
@@ -848,6 +880,7 @@
       `<div class="setrow col"><div><div class="nm">Стек сети</div><div class="hint">Если голос в Discord или игры глючат, попробуйте «Смешанный»</div></div>${seg(3, ['gvisor','mixed','system'].indexOf(s.tunStack), ['gvisor','mixed','system'].map((v, i) => `<button class="${s.tunStack === v ? 'on' : ''}" data-action="set-stack" data-v="${v}">${['Стандарт','Смешанный','Системный'][i]}</button>`).join(''))}</div>` +
       '<div class="sect">ПРИВАТНОСТЬ</div>' +
       `<div class="setrow col"><div><div class="nm">Журнал</div><div class="hint">Выкл: ядро ничего не пишет, приложение ничего не хранит</div></div>${seg(3, lv, `<button class="${lv === 0 ? 'on' : ''}" data-action="set-loglevel" data-v="off">Выкл</button><button class="${lv === 1 ? 'on' : ''}" data-action="set-loglevel" data-v="warn">Ошибки</button><button class="${lv === 2 ? 'on' : ''}" data-action="set-loglevel" data-v="info">Подробно</button>`)}</div>` +
+      row('Отправлять статус в панель', 'Тип сети, версия и режим уходят на ваш сервер oskolkikbg.ru, и только для ключей этого сервера', sw(s.sendStatus !== false, 'set-sendstatus', 'Статус в панель')) +
       row('Показывать мой IP и страну', 'Адрес запрашивается у ipwho.is (до и после подключения)', sw(s.showIp, 'set-showip', 'Показывать IP')) +
       '<div class="sect">ОБНОВЛЕНИЯ</div>' +
       row('Проверять обновления', 'При запуске и раз в 6 часов. Установщик проверяется цифровой подписью', sw(s.autoUpdate, 'set-autoupd', 'Проверять обновления')) +
@@ -979,6 +1012,7 @@
     'set-conn-start': () => { setSetting('connectOnStart', !store.settings.connectOnStart); renderModal(); },
     'set-autoreconnect': () => { setSetting('autoReconnect', !store.settings.autoReconnect); renderModal(); },
     'set-fallback': () => { setSetting('smartFallback', !store.settings.smartFallback); renderModal(); },
+    'set-sendstatus': () => { setSetting('sendStatus', store.settings.sendStatus === false); renderModal(); if (store.settings.sendStatus !== false) sendStatus(); },
     'set-showip': () => { setSetting('showIp', !store.settings.showIp); renderModal(); renderIp(); if (store.settings.showIp) refreshIp(st.status === 'CONNECTED' ? 'vpn' : 'real'); },
     'set-tray': () => { setSetting('closeToTray', !store.settings.closeToTray); invoke('set_close_to_tray', { enable: store.settings.closeToTray }); renderModal(); },
     'set-autostart': async () => {
