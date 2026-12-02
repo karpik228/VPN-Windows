@@ -353,7 +353,7 @@
   // opts: { profile, nodes, cascade, ruSplit, selectedRelay, preferredTags, rulesDir, rules:[имена файлов],
   //         procBypass:[], secret, directDns }
   function buildConfig(opts) {
-    const o = Object.assign({ cascade: false, ruSplit: true, selectedRelay: 'auto', preferredTags: [], rules: [], procBypass: [], nodes: [], directDns: '77.88.8.8', logLevel: 'warn', discordOwn: true }, opts);
+    const o = Object.assign({ cascade: false, ruSplit: true, selectedRelay: 'auto', preferredTags: [], rules: [], procBypass: [], nodes: [], directDns: '77.88.8.8', logLevel: 'warn', discordOwn: false, tunStack: 'gvisor' }, opts);
     const useCascade = o.cascade && o.nodes.length > 0;
     const has = (f) => o.rules.includes(f);
     const hasAds = has('geosite-ads.srs');
@@ -433,8 +433,8 @@
         rules: dnsRules, final: 'dns-remote', strategy: 'ipv4_only'
       },
       inbounds: [{
-        type: 'tun', tag: 'tun-in', address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'], mtu: useCascade ? 1280 : 1380,
-        auto_route: true, strict_route: true, stack: 'gvisor', endpoint_independent_nat: true, sniff: true, sniff_override_destination: false
+        type: 'tun', tag: 'tun-in', address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'], mtu: useCascade ? 1280 : 1400,
+        auto_route: true, strict_route: true, stack: ['gvisor', 'mixed', 'system'].includes(o.tunStack) ? o.tunStack : 'gvisor', endpoint_independent_nat: useCascade, sniff: true, sniff_override_destination: false
       }],
       outbounds,
       route
