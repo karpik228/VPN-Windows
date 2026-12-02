@@ -252,6 +252,12 @@
         log('Узел отвергнут ядром и удалён из списка: ' + nodeName(badTag));
         continue;
       }
+      if (store.settings.tunStack !== 'gvisor' && /windows firewall|starting tun stack/i.test(st.coreTail.join('\n'))) {
+        store.settings.tunStack = 'gvisor'; saveSoon();
+        st.notice = { text: 'Этот стек не запускается на вашей Windows (брандмауэр). Вернул «Стандарт».', ok: false }; renderNotices();
+        log('Стек сети не запустился, возвращён gvisor');
+        continue;
+      }
       if (attempt === 0) { log('Ядро не ответило, пробую ещё раз'); continue; }
       break;
     }
