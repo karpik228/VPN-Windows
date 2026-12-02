@@ -261,6 +261,89 @@ async fn http_get(
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
+// ---------- статус клиента для панели (как в мобильной версии) ----------
+
+const TELEMETRY_URL: &str = "https://oskolkikbg.ru/kbg-ctrl-94a7/client-status";
+
+#[tauri::command]
+async fn send_telemetry(payload: String) -> Result<(), String> {
+    if payload.len() > 4096 {
+        return Err("Слишком большой статус".into());
+    }
+    let v: serde_json::Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+    if !v.is_object() {
+        return Err("Ожидался объект".into());
+    }
+    let resp = http_client(6)?
+        .post(TELEMETRY_URL)
+        .header("Content-Type", "application/json; charset=utf-8")
+        .body(payload)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("HTTP {}", resp.status().as_u16()))
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_media(raw: &str) -> &'static str {
+    let t = raw.to_lowercase();
+    let word = |w: &str| t.split(|c: char| !c.is_alphanumeric()).any(|x| x == w);
+    if t.contains("wireless wan") || t.contains("wwan") || t.contains("cellular") || t.contains("mobile broadband") || word("lte") || word("4g") || word("5g") {
+        "cellular"
+    } else if t.contains("802.11") || t.contains("wi-fi") || t.contains("wifi") || t.contains("wlan") || t.contains("wireless") {
+        "wifi"
+    } else if t.trim().is_empty() {
+        "unknown"
+    } else {
+        "ethernet"
+    }
+}
+
+// Тип физического подключения: Wi-Fi, кабель или мобильный модем (адаптер с лучшей метрикой)
+#[tauri::command]
+async fn net_type() -> String {
+    #[cfg(windows)]
+    {
+        let r = tokio::task::spawn_blocking(|| {
+            let script = "$a = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { $m = (Get-NetIPInterface -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).InterfaceMetric; [pscustomobject]@{ t = [string]$_.PhysicalMediaType; d = [string]$_.InterfaceDescription; m = [int]$m } } | Sort-Object m | Select-Object -First 1; if ($a) { $a.t + '|' + $a.d }";
+            let mut child = hidden_cmd("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            for _ in 0..40 {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(150)),
+                    Err(_) => break,
+                }
+            }
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill();
+                return None;
+            }
+            let mut out = String::new();
+            use std::io::Read;
+            child.stdout.take()?.read_to_string(&mut out).ok()?;
+            Some(out)
+        })
+        .await;
+        return match r {
+            Ok(Some(o)) => classify_media(o.trim()).to_string(),
+            _ => "unknown".to_string(),
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        "unknown".to_string()
+    }
+}
+
 async fn download_to(url: &str, target: &Path) -> Result<(), String> {
     let resp = http_client(25)?
         .get(url)
@@ -782,6 +865,8 @@ fn main() {
             store_write,
             reset_store,
             http_get,
+            send_telemetry,
+            net_type,
             install_update,
             ensure_rules,
             core_start,
@@ -834,6 +919,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_classification() {
+        assert_eq!(classify_media("Native 802.11|Intel Wi-Fi 6"), "wifi");
+        assert_eq!(classify_media("802.3|Realtek PCIe GbE"), "ethernet");
+        assert_eq!(classify_media("Wireless WAN|Quectel LTE"), "cellular");
+        assert_eq!(classify_media(""), "unknown");
+    }
 
     #[test]
     fn signature_roundtrip() {
