@@ -1,5 +1,5 @@
 'use strict';
-// BrokeSec Desktop (Portable): интерфейс, WARP-каскад, 4 IP, реальный пинг, надёжное сохранение store.json.
+// BrokeSec Desktop: интерфейс, WARP-каскад, 4 IP, реальный пинг, надёжное сохранение store.json.
 (function () {
   const Core = window.BrokeCore;
   const T = window.__TAURI__;
@@ -20,7 +20,7 @@
   const WARP_IP_RE = /\b((?:162\.159|188\.114)\.\d{1,3}\.\d{1,3}|(?:8\.6\.112|8\.47\.69)\.\d{1,3})(?::(\d{1,5}))?\b/;
 
   const DEFAULTS = {
-    logLevel: 'warn',
+    logLevel: 'info',
     discordOwn: false,
     autoUpdate: true,
     token: '',
@@ -182,6 +182,9 @@
       if (typeof store.warpCascade !== 'boolean') {
         store.warpCascade = true;
       }
+      if (store.settings.logLevel === 'warn') {
+        store.settings.logLevel = 'info';
+      }
       delete store.cascade;
       store.schemaVer = 2;
     }
@@ -213,7 +216,7 @@
     if (!Array.isArray(store.liveTags)) store.liveTags = [];
     if (!Array.isArray(store.profiles)) store.profiles = [];
     if (!Array.isArray(store.nodes)) store.nodes = [];
-    if (!['off', 'warn', 'info'].includes(store.settings.logLevel)) store.settings.logLevel = 'warn';
+    if (!['off', 'warn', 'info'].includes(store.settings.logLevel)) store.settings.logLevel = 'info';
     if (!store.settings.dOwnMigrated) { store.settings.discordOwn = false; store.settings.dOwnMigrated = true; }
     storeLoaded = true;
   }
@@ -353,7 +356,7 @@
   }
 
   function humanError(m) {
-    if (/Не найдено ядро/.test(m)) return m + '\nПерезапустите portable-файл: файл ядра отсутствует или удалён антивирусом.';
+    if (/Не найдено ядро/.test(m)) return m + '\nПереустановите приложение: файл ядра отсутствует или удалён антивирусом.';
     if (/Access is denied|отказано в доступе|os error 5/i.test(m)) return m + '\nЗапустите BrokeSec от имени администратора.';
     return m;
   }
@@ -562,7 +565,7 @@
         const dd = Math.max(0, dl - lastTotals.dl); const du = Math.max(0, ul - lastTotals.ul);
         st.down = dd / dt; st.up = du / dt; pendingTraffic += dd + du;
         hist.down.push(st.down); hist.up.push(st.up);
-        if (hist.down.length > 60) { hist.down.shift(); hist.up.shift(); }
+        if (hist.down.length > 60) hist.down.shift(); hist.up.shift();
       }
       lastTotals = { dl, ul, t: now }; st.total = dl + ul;
       let d = 0; let p = 0; let b = 0; const alive = new Set();
@@ -729,7 +732,7 @@
       const body = await httpGet('https://api.github.com/repos/' + REPO + '/releases/latest', 'application/vnd.github+json');
       const j = JSON.parse(body);
       const assets = j.assets || [];
-      const asset = assets.find((a) => /portable.*\.exe$/i.test(a.name)) || assets.find((a) => /\.exe$/i.test(a.name));
+      const asset = assets.find((a) => /\.exe$/i.test(a.name));
       const sig = asset && assets.find((a) => a.name === asset.name + '.sig');
       if (j.tag_name && asset && isNewer(j.tag_name, st.version)) {
         st.update = { tag: j.tag_name, url: asset.url, sigUrl: sig ? sig.url : '', name: asset.name };
@@ -812,12 +815,17 @@
         if (!cursorDrag[key]) return;
         ev.preventDefault();
         el.setPointerCapture(ev.pointerId);
-        el.classList.add('dragging', 'moved');
-        const startX = ev.clientX - cursorDrag[key].x;
-        const startY = ev.clientY - cursorDrag[key].y;
+        el.classList.add('dragging');
+        const baseX = cursorDrag[key].x;
+        const baseY = cursorDrag[key].y;
+        const downX = ev.clientX;
+        const downY = ev.clientY;
         const onMove = (me) => {
-          const x = Math.max(-180, Math.min(180, me.clientX - startX));
-          const y = Math.max(-110, Math.min(140, me.clientY - startY));
+          const dx = me.clientX - downX;
+          const dy = me.clientY - downY;
+          if (Math.abs(dx) > 2 || Math.abs(dy) > 2) el.classList.add('moved');
+          const x = Math.max(-170, Math.min(170, baseX + dx));
+          const y = Math.max(-95, Math.min(125, baseY + dy));
           cursorDrag[key] = { x, y };
           el.style.transform = `translate(${x}px, ${y}px)`;
         };
@@ -1116,7 +1124,7 @@
       const c = center();
       if (on || busy) {
         const k = (ts / (busy ? 1100 : 2200)) % 1;
-        for (let i = 0; i < 3; i++) { const f = (k + i / 3) % 1; ctx.strokeStyle = 'rgba(255,30,60,' + (0.28 * (1 - f)).toFixed(3) + ')'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(c.x, c.y, 110 + f * 230, 0, Math.PI * 2); ctx.stroke(); }
+        for (let i = 0; i < 3; i++) { const f = (k + i / 3) % 1; ctx.strokeStyle = 'rgba(255,30,60,' + (0.28 * (1 - f)).toFixed(3) + ')'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(c.x, c.y, 100 + f * 210, 0, Math.PI * 2); ctx.stroke(); }
       }
       if (on) {
         const rate = Math.min(0.9, 0.06 + (st.down + st.up) / 2500000);
@@ -1200,15 +1208,14 @@
       row('Умный резерв', 'Свой сервер молчит: сам переходит на каскад Анти-БС', sw(s.smartFallback, 'set-fallback', 'Умный резерв')) +
       row('Discord через мой ключ', 'Только если ваш сервер доступен и во время белых списков. Обычно оставьте выключенным', sw(s.discordOwn, 'set-discord', 'Discord через мой ключ')) +
       '<div class="sect">ПРИВАТНОСТЬ</div>' +
-      `<div class="setrow col"><div><div class="nm">Журнал</div><div class="hint">Выкл: ядро ничего не пишет, приложение ничего не хранит</div></div>${seg(3, lv, `<button class="${lv === 0 ? 'on' : ''}" data-action="set-loglevel" data-v="off">Выкл</button><button class="${lv === 1 ? 'on' : ''}" data-action="set-loglevel" data-v="warn">Ошибки</button><button class="${lv === 2 ? 'on' : ''}" data-action="set-loglevel" data-v="info">Подробно</button>`)}</div>` +
+      `<div class="setrow col"><div><div class="nm">Журнал</div><div class="hint">Для отлова IP узла WARP нужен режим «Подробно»</div></div>${seg(3, lv, `<button class="${lv === 0 ? 'on' : ''}" data-action="set-loglevel" data-v="off">Выкл</button><button class="${lv === 1 ? 'on' : ''}" data-action="set-loglevel" data-v="warn">Ошибки</button><button class="${lv === 2 ? 'on' : ''}" data-action="set-loglevel" data-v="info">Подробно</button>`)}</div>` +
       row('Отправлять статус в панель', 'Тип сети, версия и режим (прямой / WARP / Анти-БС) уходят на ваш сервер oskolkikbg.ru', sw(s.sendStatus !== false, 'set-sendstatus', 'Статус в панель')) +
       row('Показывать мой IP и страну', 'Адрес запрашивается у ipwho.is (до и после подключения)', sw(s.showIp, 'set-showip', 'Показывать IP')) +
       '<div class="sect">ОБНОВЛЕНИЯ</div>' +
-      row('Проверять обновления', 'При запуске и раз в 6 часов. Файл проверяется цифровой подписью', sw(s.autoUpdate, 'set-autoupd', 'Проверять обновления')) +
+      row('Проверять обновления', 'При запуске и раз в 6 часов. Установщик проверяется цифровой подписью', sw(s.autoUpdate, 'set-autoupd', 'Проверять обновления')) +
       `<div class="setrow"><div class="grow"><div class="nm">Версия ${esc(st.version)}</div><div class="hint">${st.update ? 'Доступна ' + esc(st.update.tag) : 'Установлена последняя или проверка не выполнялась'}</div></div>
         <button class="btn sm" data-action="check-update" ${st.checkingUpdate ? 'disabled' : ''}>${st.checkingUpdate ? 'Проверяю…' : 'Проверить'}</button></div>` +
-      '<div class="sect">ХРАНИЛИЩЕ PORTABLE</div>' +
-      `<div class="setrow"><div class="grow"><div class="nm">Папка данных</div><div class="hint mono">${esc(st.paths ? st.paths.data : '')}</div></div></div>` +
+      '<div class="sect">ДОПОЛНИТЕЛЬНО</div>' +
       `<div class="setrow col"><div class="nm">Токен GitHub</div><div class="hint">Нужен только для закрытых подписок. Хранится на этом компьютере.</div><input type="text" id="tokenInput" style="-webkit-text-security:disc" placeholder="ghp_…  (необязательно)" value="${esc(s.token)}" autocomplete="off" spellcheck="false"></div>` +
       `<div class="setrow"><div class="grow"><div class="nm">Сбросить всё</div><div class="hint">Ключи, подписки и статистика будут удалены</div></div><button class="btn sm danger" data-action="reset-all">${st.confirmReset ? 'Точно сбросить?' : 'Сбросить'}</button></div>`;
     return sheet('Настройки', body, '<button class="btn ghost" data-action="open-subs">Подписки…</button><button class="btn primary" data-action="save-settings">Готово</button>');
@@ -1453,7 +1460,6 @@
     const splashDone = splash(900);
     try {
       await loadStore();
-      if (!store.profiles.length && !store.cascadeModeUserSet) store.cascadeMode = 'on';
       try { st.paths = await invoke('paths'); } catch (e) { st.paths = { data: '', rules: '' }; }
       try { st.version = await T.app.getVersion(); } catch (_) {}
       try { await invoke('set_close_to_tray', { enable: store.settings.closeToTray }); } catch (_) {}
@@ -1479,7 +1485,7 @@
       setInterval(() => { const c = $('clock'); if (c && st.since) c.textContent = fmtClock(Date.now() - st.since); }, 1000);
       requestAnimationFrame(tweenLoop);
       renderAll();
-      log('BrokeSec Desktop Portable ' + st.version + ' запущен');
+      log('BrokeSec Desktop ' + st.version + ' запущен');
       syncAutostart();
     } catch (e) {
       st.error = 'Ошибка запуска: ' + String(e && e.message ? e.message : e);
