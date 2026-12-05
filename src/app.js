@@ -1433,45 +1433,63 @@
 
   // ---------- старт ----------
   const SPLASH = ['ИНИЦИАЛИЗАЦИЯ ЯДРА HIDDIFY', 'ЗАГРУЗКА МАРШРУТОВ', 'WARP КАСКАД ГОТОВ'];
+  function hideSplashNow() {
+    const sp = $('splash');
+    if (!sp) return;
+    sp.classList.add('out');
+    setTimeout(() => { try { sp.remove(); } catch (_) {} }, 600);
+  }
   async function splash(minMs) {
     const sp = $('splash'); const lg = $('splashLog');
-    SPLASH.forEach((t, i) => setTimeout(() => { lg.innerHTML += `<div>&gt; ${t} <b>OK</b></div>`; }, 160 + i * 230));
+    if (!sp) return;
+    if (lg) SPLASH.forEach((t, i) => setTimeout(() => { lg.innerHTML += `<div>&gt; ${t} <b>OK</b></div>`; }, 160 + i * 230));
     await sleep(minMs);
-    sp.classList.add('out'); setTimeout(() => sp.remove(), 600);
+    hideSplashNow();
   }
 
   async function init() {
+    setTimeout(hideSplashNow, 2500);
     document.body.classList.add('intro');
-    const splashDone = splash(1000);
-    await loadStore();
-    if (!store.profiles.length && !store.cascadeModeUserSet) store.cascadeMode = 'on';
-    try { st.paths = await invoke('paths'); } catch (e) { st.paths = { data: '', rules: '' }; }
-    try { st.version = await T.app.getVersion(); } catch (_) {}
-    try { await invoke('set_close_to_tray', { enable: store.settings.closeToTray }); } catch (_) {}
-    await listen('core-log', (e) => {
-      const line = String(e.payload);
-      st.coreTail.push(line.slice(0, 400));
-      if (st.coreTail.length > 40) st.coreTail.shift();
-      log(line);
-      noteCoreLogForWarp(line);
-    });
-    await listen('core-exit', (e) => onCoreExit(e.payload));
-    window.addEventListener('beforeunload', () => {
-      if (!storeLoaded || resetting || storeCorrupted) return;
-      flushTraffic();
+    const splashDone = splash(900);
+    try {
+      await loadStore();
+      if (!store.profiles.length && !store.cascadeModeUserSet) store.cascadeMode = 'on';
+      try { st.paths = await invoke('paths'); } catch (e) { st.paths = { data: '', rules: '' }; }
+      try { st.version = await T.app.getVersion(); } catch (_) {}
+      try { await invoke('set_close_to_tray', { enable: store.settings.closeToTray }); } catch (_) {}
       try {
-        const lightStore = Object.assign({}, store);
-        delete lightStore.nodes;
-        invoke('store_write', { json: JSON.stringify(lightStore) });
+        await listen('core-log', (e) => {
+          const line = String(e.payload);
+          st.coreTail.push(line.slice(0, 400));
+          if (st.coreTail.length > 40) st.coreTail.shift();
+          log(line);
+          noteCoreLogForWarp(line);
+        });
+        await listen('core-exit', (e) => onCoreExit(e.payload));
       } catch (_) {}
-    });
-    setInterval(() => { const c = $('clock'); if (c && st.since) c.textContent = fmtClock(Date.now() - st.since); }, 1000);
-    requestAnimationFrame(tweenLoop);
-    renderAll();
-    log('BrokeSec Desktop Portable ' + st.version + ' запущен');
-    syncAutostart();
-    await splashDone;
-    setTimeout(() => document.body.classList.remove('intro'), 1400);
+      window.addEventListener('beforeunload', () => {
+        if (!storeLoaded || resetting || storeCorrupted) return;
+        flushTraffic();
+        try {
+          const lightStore = Object.assign({}, store);
+          delete lightStore.nodes;
+          invoke('store_write', { json: JSON.stringify(lightStore) });
+        } catch (_) {}
+      });
+      setInterval(() => { const c = $('clock'); if (c && st.since) c.textContent = fmtClock(Date.now() - st.since); }, 1000);
+      requestAnimationFrame(tweenLoop);
+      renderAll();
+      log('BrokeSec Desktop Portable ' + st.version + ' запущен');
+      syncAutostart();
+    } catch (e) {
+      st.error = 'Ошибка запуска: ' + String(e && e.message ? e.message : e);
+      st.status = 'ERROR';
+      try { renderAll(); } catch (_) {}
+    } finally {
+      await splashDone;
+      hideSplashNow();
+      setTimeout(() => document.body.classList.remove('intro'), 1400);
+    }
 
     if (store.settings.showIp) refreshIp('real');
     if (effCascade() && (!store.nodes.length || Date.now() - store.lastSubUpdate > SUB_STALE_MS)) updateSubscription(true).catch(() => {});
