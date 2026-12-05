@@ -1,10 +1,10 @@
-// BrokeSec Desktop (Portable): оболочка Tauri вокруг ядра Hiddify sing-box.
+// BrokeSec Desktop: оболочка Tauri вокруг ядра Hiddify sing-box (установщик NSIS).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -19,12 +19,7 @@ const USER_AGENT: &str = "BrokeSec-Desktop/1.0";
 const TASK_NAME: &str = "BrokeSec Autostart";
 const UPDATE_REPO: &str = "karpik228/VPN-Windows";
 const UPDATE_PUBKEY_HEX: &str = "e526278a8b1a8b55fdae95fa5966bef7d2a634b5fcd99be98a2dd530d1bf9b75";
-
-const BUNDLED_SINGBOX: &[u8] = include_bytes!("../bin/sing-box.exe");
-const BUNDLED_WINTUN: &[u8] = include_bytes!("../bin/wintun.dll");
-
-static DATA_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
-static CORE_EXTRACT_LOCK: Mutex<()> = Mutex::new(());
+const CORE_SCHEMA_STAMP: &str = "hiddify-1.15-v1";
 
 #[derive(Default)]
 struct CoreState {
@@ -37,35 +32,7 @@ struct Flags {
     autostart_launch: bool,
 }
 
-// ---------- общие помощники и пути portable ----------
-
-fn plain_path(p: &Path) -> String {
-    let s = p.to_string_lossy().to_string();
-    s.strip_prefix(r"\\?\").map(|x| x.to_string()).unwrap_or(s)
-}
-
-fn fnv1a_64(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-fn is_dir_writable(dir: &Path) -> bool {
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let probe = dir.join(format!(".probe_{}", unique_suffix()));
-    match std::fs::write(&probe, b"ok") {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
-}
+// ---------- общие помощники ----------
 
 fn programdata_dir() -> Option<PathBuf> {
     std::env::var("ProgramData")
@@ -73,32 +40,10 @@ fn programdata_dir() -> Option<PathBuf> {
         .map(|p| PathBuf::from(p).join("BrokeSec"))
 }
 
-fn resolve_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let portable = exe_dir.join("BrokeSec-data");
-            if is_dir_writable(&portable) {
-                return Ok(portable);
-            }
-        }
-    }
-    if let Some(pd) = programdata_dir().map(|d| d.join("data")) {
-        if std::fs::create_dir_all(&pd).is_ok() {
-            return Ok(pd);
-        }
-    }
+fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
-}
-
-fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    if let Some(cached) = DATA_DIR_CACHE.get() {
-        return Ok(cached.clone());
-    }
-    let resolved = resolve_data_dir(app)?;
-    let _ = DATA_DIR_CACHE.set(resolved.clone());
-    Ok(resolved)
 }
 
 fn rules_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -107,50 +52,9 @@ fn rules_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn bin_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = data_dir(app)?.join("bin");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir)
-}
-
-fn ensure_bundled_core(app: &AppHandle) -> Result<PathBuf, String> {
-    let _guard = CORE_EXTRACT_LOCK.lock().map_err(|e| e.to_string())?;
-
-    let dir = bin_dir(app)?;
-    let exe_path = dir.join("sing-box.exe");
-    let dll_path = dir.join("wintun.dll");
-    let stamp_path = dir.join(".core_stamp");
-    let expected_stamp = format!(
-        "{}:{:016x}:{}:{:016x}",
-        BUNDLED_SINGBOX.len(),
-        fnv1a_64(BUNDLED_SINGBOX),
-        BUNDLED_WINTUN.len(),
-        fnv1a_64(BUNDLED_WINTUN)
-    );
-    let current_stamp = std::fs::read_to_string(&stamp_path).unwrap_or_default();
-    let needs_extract = current_stamp.trim() != expected_stamp
-        || !exe_path.exists()
-        || !dll_path.exists()
-        || std::fs::metadata(&exe_path).map(|m| m.len()).unwrap_or(0) != BUNDLED_SINGBOX.len() as u64;
-
-    if needs_extract {
-        let exe_tmp = dir.join(format!("sing-box.exe.{}.tmp", unique_suffix()));
-        std::fs::write(&exe_tmp, BUNDLED_SINGBOX).map_err(|e| format!("Не удалось распаковать ядро: {e}"))?;
-        replace_file_with_retry(&exe_tmp, &exe_path).map_err(|e| format!("Не удалось обновить sing-box.exe: {e}"))?;
-
-        let dll_tmp = dir.join(format!("wintun.dll.{}.tmp", unique_suffix()));
-        std::fs::write(&dll_tmp, BUNDLED_WINTUN).map_err(|e| format!("Не удалось распаковать wintun.dll: {e}"))?;
-        replace_file_with_retry(&dll_tmp, &dll_path).map_err(|e| format!("Не удалось обновить wintun.dll: {e}"))?;
-
-        let _ = std::fs::write(&stamp_path, expected_stamp);
-
-        if let Ok(dd) = data_dir(app) {
-            for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
-                let _ = std::fs::remove_file(dd.join(name));
-            }
-        }
-    }
-    Ok(exe_path)
+fn plain_path(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    s.strip_prefix(r"\\?\").map(|x| x.to_string()).unwrap_or(s)
 }
 
 fn replace_file_with_retry(src: &Path, dst: &Path) -> Result<(), String> {
@@ -238,6 +142,19 @@ fn cleanup_update_dirs() {
                     let _ = std::fs::remove_dir_all(e.path());
                 }
             }
+        }
+    }
+}
+
+fn migrate_core_cache_if_needed(app: &AppHandle) {
+    if let Ok(dir) = data_dir(app) {
+        let stamp_file = dir.join(".core_schema");
+        let cur = std::fs::read_to_string(&stamp_file).unwrap_or_default();
+        if cur.trim() != CORE_SCHEMA_STAMP {
+            for f in ["cache.db", "cache.db-wal", "cache.db-shm"] {
+                let _ = std::fs::remove_file(dir.join(f));
+            }
+            let _ = std::fs::write(&stamp_file, CORE_SCHEMA_STAMP);
         }
     }
 }
@@ -355,19 +272,16 @@ fn store_read(app: AppHandle) -> Result<String, String> {
         return Ok(ok);
     }
 
-    let mut legacy_candidates: Vec<PathBuf> = Vec::new();
     if let Some(pd) = programdata_dir() {
-        legacy_candidates.push(pd.join("store.backup.json"));
-        legacy_candidates.push(pd.join("data").join("store.json"));
-    }
-    if let Ok(app_data) = app.path().app_data_dir() {
-        legacy_candidates.push(app_data.join("store.json"));
-        legacy_candidates.push(app_data.join("store.json.bak"));
-    }
-    for cand in legacy_candidates {
-        if let Some(ok) = read_valid_json_file(&cand) {
-            let _ = write_atomic_json(&dir, "store.json", &ok);
-            return Ok(ok);
+        for cand in [
+            pd.join("store.backup.json"),
+            pd.join("store.backup.json.bak"),
+            pd.join("data").join("store.json"),
+        ] {
+            if let Some(ok) = read_valid_json_file(&cand) {
+                let _ = write_atomic_json(&dir, "store.json", &ok);
+                return Ok(ok);
+            }
         }
     }
     Ok(String::new())
@@ -416,10 +330,6 @@ fn reset_store(app: AppHandle) -> Result<(), String> {
     if let Some(pd) = programdata_dir() {
         let _ = std::fs::remove_file(pd.join("store.backup.json"));
         let _ = std::fs::remove_file(pd.join("store.backup.json.bak"));
-    }
-    if let Ok(app_data) = app.path().app_data_dir() {
-        let _ = std::fs::remove_file(app_data.join("store.json"));
-        let _ = std::fs::remove_file(app_data.join("store.json.bak"));
     }
     Ok(())
 }
@@ -693,7 +603,10 @@ fn remove_config(app: &AppHandle) {
 }
 
 fn core_exe(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(bin_dir(app)?.join(if cfg!(windows) { "sing-box.exe" } else { "sing-box" }))
+    let res_dir = app.path().resource_dir().map_err(|e| e.to_string())?;
+    let bin_dir = PathBuf::from(plain_path(&res_dir)).join("bin");
+    let exe_name = if cfg!(windows) { "sing-box.exe" } else { "sing-box" };
+    Ok(bin_dir.join(exe_name))
 }
 
 #[tauri::command]
@@ -705,17 +618,18 @@ async fn core_start(
     kill_core(&state).await;
     serde_json::from_str::<serde_json::Value>(&config).map_err(|e| format!("Конфиг повреждён: {e}"))?;
 
-    let app_clone = app.clone();
-    let exe = tokio::task::spawn_blocking(move || ensure_bundled_core(&app_clone))
-        .await
-        .map_err(|e| e.to_string())??;
+    migrate_core_cache_if_needed(&app);
     let data = data_dir(&app)?;
-    let exe_dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-
     let cfg_path = data.join("config.json");
     let cfg_tmp = data.join(format!("config.json.{}.tmp", unique_suffix()));
     std::fs::write(&cfg_tmp, config).map_err(|e| e.to_string())?;
     replace_file_with_retry(&cfg_tmp, &cfg_path)?;
+
+    let exe = core_exe(&app)?;
+    let bin_dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    if !exe.exists() {
+        return Err(format!("Не найдено ядро: {}", plain_path(&exe)));
+    }
 
     let mut cmd = Command::new(&exe);
     cmd.arg("run")
@@ -723,7 +637,7 @@ async fn core_start(
         .arg(plain_path(&cfg_path))
         .arg("-D")
         .arg(plain_path(&data))
-        .current_dir(&exe_dir)
+        .current_dir(&bin_dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -831,7 +745,7 @@ fn kill_orphan_core(app: &AppHandle) {
     }
 }
 
-// ---------- обновления (Portable самозамена exe) ----------
+// ---------- обновления (NSIS установщик) ----------
 
 fn verify_signature(data: &[u8], sig_hex: &str) -> Result<(), String> {
     let key_bytes: [u8; 32] = hex_decode(UPDATE_PUBKEY_HEX)?
@@ -871,25 +785,6 @@ async fn fetch_asset(url: &str, token: &Option<String>, max: usize) -> Result<Ve
     Ok(bytes.to_vec())
 }
 
-fn encode_ps_base64(script: &str) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut bytes = Vec::with_capacity(script.len() * 2);
-    for u in script.encode_utf16() {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as usize;
-        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
-        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
-        out.push(TABLE[b0 >> 2] as char);
-        out.push(TABLE[((b0 & 3) << 4) | (b1 >> 4)] as char);
-        out.push(if chunk.len() > 1 { TABLE[((b1 & 0xf) << 2) | (b2 >> 6)] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[b2 & 0x3f] as char } else { '=' });
-    }
-    out
-}
-
 #[tauri::command]
 async fn install_update(
     app: AppHandle,
@@ -910,32 +805,16 @@ async fn install_update(
     verify_signature(&bytes, &sig_hex)?;
 
     let dir = secure_dir("BrokeSec-upd")?;
-    let new_exe = dir.join("BrokeSec-Portable.exe");
-    write_new(&new_exe, &bytes)?;
-    let again = std::fs::read(&new_exe).map_err(|e| e.to_string())?;
+    let path = dir.join("BrokeSec-setup.exe");
+    write_new(&path, &bytes)?;
+    let again = std::fs::read(&path).map_err(|e| e.to_string())?;
     verify_signature(&again, &sig_hex)?;
-
-    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let pid = std::process::id();
 
     kill_core(&state).await;
     remove_config(&app);
-
-    let src_str = plain_path(&new_exe).replace('\'', "''");
-    let dst_str = plain_path(&current_exe).replace('\'', "''");
-    let dir_str = plain_path(&dir).replace('\'', "''");
-    let ps = format!(
-        "Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue; \
-         for ($i=0; $i -lt 20; $i++) {{ try {{ Copy-Item -LiteralPath '{src_str}' -Destination '{dst_str}' -Force -ErrorAction Stop; break }} catch {{ Start-Sleep -Milliseconds 250 }} }}; \
-         Start-Process -FilePath '{dst_str}'; \
-         Remove-Item -LiteralPath '{dir_str}' -Recurse -Force -ErrorAction SilentlyContinue"
-    );
-    let encoded = encode_ps_base64(&ps);
-    hidden_cmd("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+    std::process::Command::new(&path)
         .spawn()
-        .map_err(|e| format!("Не удалось запустить обновление: {e}"))?;
-
+        .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
     app.exit(0);
     Ok(())
 }
@@ -1123,19 +1002,14 @@ fn main() {
                 Err(_) => flags.tray_ok.store(false, Ordering::Relaxed),
             }
             let hide = autostart_launch && flags.tray_ok.load(Ordering::Relaxed);
-            if hide {
-                if let Some(w) = handle.get_webview_window("main") {
-                    let _ = w.hide();
-                }
-            } else {
+            if !hide {
                 show_main(&handle);
             }
 
-            // Фоновая подготовка ядра (не тормозит открытие окна)
             let bg = handle.clone();
             tauri::async_runtime::spawn_blocking(move || {
+                migrate_core_cache_if_needed(&bg);
                 kill_orphan_core(&bg);
-                let _ = ensure_bundled_core(&bg);
                 cleanup_update_dirs();
             });
             Ok(())
