@@ -274,7 +274,7 @@
       if (l.startsWith('vmess://')) return parseVmess(line, idx);
       if (l.startsWith('ss://')) return parseSS(line, idx);
       if (l.startsWith('hysteria2://') || l.startsWith('hy2://')) return parseHy2(line, idx);
-    } catch (_) { /* битая строка */ }
+    } catch (_) {}
     return null;
   }
 
@@ -343,7 +343,6 @@
   function isReality(n) { return !!(n.out && n.out.tls && n.out.tls.reality && n.out.tls.reality.enabled); }
   function isVision(n) { return !!(n.out && String(n.out.flow || '').toLowerCase().includes('vision')); }
 
-  // Конфиг Hiddify sing-box 1.15: rule actions, new DNS servers, native endpoint type="warp" (AmneziaWG + scanner).
   function buildConfig(opts) {
     const o = Object.assign({
       cascade: false,
@@ -355,7 +354,7 @@
       procBypass: [],
       nodes: [],
       directDns: '77.88.8.8',
-      logLevel: 'warn',
+      logLevel: 'info',
       discordOwn: false
     }, opts);
 
@@ -372,7 +371,6 @@
       (String(ownOut.type).toLowerCase() === 'vless' && isVision(o.profile))
     );
 
-    // DNS в формате sing-box 1.15
     const dnsServers = [
       (useCascade || !udpCapable)
         ? { tag: 'dns-remote', type: 'https', server: '9.9.9.9', path: '/dns-query', detour: 'proxy' }
@@ -488,7 +486,7 @@
         type: 'tun',
         tag: 'tun-in',
         address: ['172.19.0.1/30'],
-        mtu: useCascade ? 1280 : (useWarp ? 1400 : 9000),
+        mtu: useCascade ? 1280 : (useWarp ? 1380 : 9000),
         auto_route: true,
         strict_route: true
       }],
