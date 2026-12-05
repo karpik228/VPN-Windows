@@ -1,5 +1,4 @@
-// Чистая логика без доступа к DOM и Tauri: разбор ключей/подписок и сборка конфига sing-box.
-// Порт HysteriaUriParser.kt и SubscriptionParser.kt из Android-версии.
+// Чистая логика без доступа к DOM и Tauri: разбор ключей/подписок и сборка конфига Hiddify sing-box 1.15.
 (function (root) {
   'use strict';
 
@@ -15,14 +14,13 @@
   const VALID_PACKET_ENC = new Set(['', 'xudp', 'packetaddr']);
   const VALID_ALPN = new Set(['h2', 'http/1.1', 'h3']);
   const VALID_VMESS_SEC = new Set(['auto', 'none', 'zero', 'aes-128-gcm', 'chacha20-poly1305']);
-  const UNSUPPORTED_TRANSPORTS = new Set(['kcp', 'mkcp', 'quic', 'domainsocket', 'ds', 'xhttp', 'splithttp']);
+  const UNSUPPORTED_TRANSPORTS = new Set(['kcp', 'mkcp', 'quic', 'domainsocket', 'ds']);
   const VALID_SS_METHODS = new Set([
     'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305', 'xchacha20-ietf-poly1305',
     '2022-blake3-aes-128-gcm', '2022-blake3-aes-256-gcm', '2022-blake3-chacha20-poly1305',
     'aes-128-ctr', 'aes-192-ctr', 'aes-256-ctr', 'aes-128-cfb', 'aes-192-cfb', 'aes-256-cfb', 'chacha20', 'chacha20-ietf'
   ]);
 
-  // ---------- утилиты ----------
   function safeDecode(s) {
     try { return decodeURIComponent(s); } catch (_) { return s; }
   }
@@ -78,7 +76,7 @@
     const uniq = [...new Set(parsed)];
     if (uniq.length) return uniq;
     if (net === 'ws' || net === 'httpupgrade') return ['http/1.1'];
-    if (['grpc', 'http', 'h2'].includes(net)) return ['h2'];
+    if (['grpc', 'http', 'h2', 'xhttp', 'splithttp'].includes(net)) return ['h2'];
     return [];
   }
   function validRealityKey(pbk) {
@@ -118,7 +116,7 @@
       out.transport = tr;
     } else if (type === 'grpc') {
       out.transport = { type: 'grpc', service_name: (params.servicename && params.servicename.trim()) || rawPath.replace(/^\/+/, '') };
-    } else if (type === 'httpupgrade') {
+    } else if (type === 'httpupgrade' || type === 'xhttp' || type === 'splithttp') {
       out.transport = { type: 'httpupgrade', host: hostHeader, path: rawPath };
     } else if (type === 'http' || type === 'h2') {
       out.transport = { type: 'http', host: [hostHeader], path: rawPath };
@@ -136,7 +134,6 @@
     return { rest, fragment, params: parseQuery(query) };
   }
 
-  // ---------- парсеры протоколов ----------
   function parseVless(uri, idx) {
     const { rest, fragment, params } = splitUri(uri);
     const net = String(params.type || '').toLowerCase();
@@ -303,7 +300,6 @@
     return nodes;
   }
 
-  // Склейка нескольких списков узлов (встроенный пул): чередуем источники, убираем дубли
   const MAX_STORED_NODES = 1200;
   function mergeNodeLists(lists) {
     const out = []; const seen = new Set(); const used = new Set();
@@ -324,7 +320,6 @@
     return out;
   }
 
-  // Один ключ → профиль (всё готово для outbound "proxy")
   function parseKey(raw) {
     const line = String(raw || '').trim();
     if (!line) throw new Error('Вставьте ссылку на сервер');
@@ -348,29 +343,56 @@
   function isReality(n) { return !!(n.out && n.out.tls && n.out.tls.reality && n.out.tls.reality.enabled); }
   function isVision(n) { return !!(n.out && String(n.out.flow || '').toLowerCase().includes('vision')); }
 
-  // ---------- конфиг sing-box ----------
-  // opts: { profile, nodes, cascade, ruSplit, selectedRelay, preferredTags, rulesDir, rules:[имена файлов],
-  //         procBypass:[], secret, directDns }
+  // Конфиг Hiddify sing-box 1.15: rule actions, new DNS servers, native endpoint type="warp" (AmneziaWG + scanner).
   function buildConfig(opts) {
-    const o = Object.assign({ cascade: false, ruSplit: true, selectedRelay: 'auto', preferredTags: [], rules: [], procBypass: [], nodes: [], directDns: '77.88.8.8', logLevel: 'warn', discordOwn: false, tunStack: 'gvisor' }, opts);
+    const o = Object.assign({
+      cascade: false,
+      warpCascade: true,
+      ruSplit: true,
+      selectedRelay: 'auto',
+      preferredTags: [],
+      rules: [],
+      procBypass: [],
+      nodes: [],
+      directDns: '77.88.8.8',
+      logLevel: 'warn',
+      discordOwn: false
+    }, opts);
+
     const useCascade = o.cascade && o.nodes.length > 0;
+    const useWarp = !useCascade && !!o.warpCascade && !!o.profile;
     const has = (f) => o.rules.includes(f);
     const hasAds = has('geosite-ads.srs');
     const hasRu = o.ruSplit && has('geosite-ru.srs') && has('geoip-ru.srs');
     const rsPath = (f) => (o.rulesDir + '/' + f).replace(/\\/g, '/');
 
-    const dnsRules = [
-      { outbound: ['any'], server: 'dns-direct' },
-      { domain_suffix: DISCORD_DOMAINS, server: 'dns-remote' },
-      { domain_suffix: SPEEDTEST_DOMAINS, server: 'dns-remote' }
+    const ownOut = o.profile && o.profile.out ? JSON.parse(JSON.stringify(o.profile.out)) : null;
+    const udpCapable = ownOut && (
+      /^(hysteria2?|tuic)$/i.test(String(ownOut.type)) ||
+      (String(ownOut.type).toLowerCase() === 'vless' && isVision(o.profile))
+    );
+
+    // DNS в формате sing-box 1.15
+    const dnsServers = [
+      (useCascade || !udpCapable)
+        ? { tag: 'dns-remote', type: 'https', server: '9.9.9.9', path: '/dns-query', detour: 'proxy' }
+        : { tag: 'dns-remote', type: 'udp', server: '9.9.9.9', detour: 'proxy' },
+      { tag: 'dns-direct', type: 'udp', server: o.directDns }
     ];
-    if (hasAds) dnsRules.push({ rule_set: ['geosite-ads'], server: 'dns-block' });
+
+    const dnsRules = [
+      { domain_suffix: DISCORD_DOMAINS, action: 'route', server: 'dns-remote' },
+      { domain_suffix: SPEEDTEST_DOMAINS, action: 'route', server: 'dns-remote' }
+    ];
+    if (hasAds) dnsRules.push({ rule_set: ['geosite-ads'], action: 'predefined', rcode: 'NOERROR' });
     if (o.ruSplit) {
-      dnsRules.push({ domain_suffix: ['oskolkikbg.ru'], server: 'dns-remote' });
-      if (hasRu) dnsRules.push({ rule_set: ['geosite-ru'], server: 'dns-direct' });
+      dnsRules.push({ domain_suffix: ['oskolkikbg.ru'], action: 'route', server: 'dns-remote' });
+      if (hasRu) dnsRules.push({ rule_set: ['geosite-ru'], action: 'route', server: 'dns-direct' });
     }
 
     const outbounds = [];
+    const endpoints = [];
+
     if (useCascade) {
       const rawSel = String(o.selectedRelay).replace(/^hop-/, '');
       const byTag = new Map(o.nodes.map((n) => [n.tag, n]));
@@ -389,36 +411,55 @@
       outbounds.push({ type: 'urltest', tag: AUTO_TAG, outbounds: tags.slice(0, MAX_URLTEST), url: 'https://www.gstatic.com/generate_204', interval: '5m', tolerance: 150, interrupt_exist_connections: false });
       const def = o.selectedRelay !== 'auto' && tags.includes(rawSel) ? rawSel : AUTO_TAG;
       outbounds.push({ type: 'selector', tag: 'proxy', outbounds: [AUTO_TAG, ...tags], default: def, interrupt_exist_connections: true });
+    } else if (useWarp) {
+      const directOut = JSON.parse(JSON.stringify(o.profile.out));
+      directOut.tag = 'proxy-direct';
+      delete directOut.domain_resolver;
+      delete directOut.detour;
+
+      const warpOut = JSON.parse(JSON.stringify(directOut));
+      warpOut.tag = 'proxy-warp';
+      warpOut.detour = 'warp';
+
+      outbounds.push(
+        { type: 'fallback', tag: 'proxy', outbounds: ['proxy-warp', 'proxy-direct'], blacklist_timeout: '30s' },
+        directOut,
+        warpOut
+      );
+
+      endpoints.push({
+        type: 'warp',
+        tag: 'warp',
+        mode: 'awg',
+        mtu: 1400,
+        profile: { detour: 'proxy-direct' },
+        scanner: { enabled: true }
+      });
     } else {
       const out = JSON.parse(JSON.stringify(o.profile.out));
       out.tag = 'proxy'; delete out.domain_resolver; delete out.detour;
       outbounds.push(out);
     }
-    // Discord: голос идёт по UDP, а узлы белых списков (vless/trojan) UDP часто не тянут.
-    // В каскаде Discord пускаем через собственный ключ, если он есть и умеет UDP (hysteria2/tuic/vless+vision).
-    const ownOut = o.profile && o.profile.out ? JSON.parse(JSON.stringify(o.profile.out)) : null;
-    const udpCapable = ownOut && (
-      /^(hysteria2?|tuic)$/i.test(String(ownOut.type)) ||
-      (String(ownOut.type).toLowerCase() === 'vless' && isVision(o.profile))
-    );
+
     const discordOwn = useCascade && o.discordOwn && udpCapable;
     if (discordOwn) { ownOut.tag = 'own'; delete ownOut.domain_resolver; delete ownOut.detour; outbounds.push(ownOut); }
-    outbounds.push({ type: 'direct', tag: 'direct' }, { type: 'block', tag: 'block' }, { type: 'dns', tag: 'dns-out' });
+    outbounds.push({ type: 'direct', tag: 'direct' });
 
     const routeRules = [
-      { protocol: 'dns', outbound: 'dns-out' },
-      { ip_is_private: true, outbound: 'direct' }
+      { action: 'sniff' },
+      { protocol: 'dns', action: 'hijack-dns' },
+      { ip_is_private: true, action: 'route', outbound: 'direct' }
     ];
-    if (o.procBypass.length) routeRules.push({ process_name: o.procBypass, outbound: 'direct' });
-    routeRules.push({ domain_suffix: SPEEDTEST_DOMAINS, outbound: 'proxy' });
-    if (hasAds) routeRules.push({ rule_set: ['geosite-ads'], outbound: 'block' });
+    if (o.procBypass.length) routeRules.push({ process_name: o.procBypass, action: 'route', outbound: 'direct' });
+    routeRules.push({ domain_suffix: SPEEDTEST_DOMAINS, action: 'route', outbound: 'proxy' });
+    if (hasAds) routeRules.push({ rule_set: ['geosite-ads'], action: 'reject' });
     const discordOut = discordOwn ? 'own' : 'proxy';
-    routeRules.push({ domain_suffix: DISCORD_DOMAINS, outbound: discordOut });
-    routeRules.push({ process_name: ['Discord.exe', 'DiscordPTB.exe', 'DiscordCanary.exe'], outbound: discordOut });
-    if (useCascade) routeRules.push({ protocol: 'quic', outbound: 'block' });
+    routeRules.push({ domain_suffix: DISCORD_DOMAINS, action: 'route', outbound: discordOut });
+    routeRules.push({ process_name: ['Discord.exe', 'DiscordPTB.exe', 'DiscordCanary.exe'], action: 'route', outbound: discordOut });
+    if (useCascade) routeRules.push({ protocol: 'quic', action: 'reject' });
     if (o.ruSplit) {
-      routeRules.push({ domain_suffix: ['oskolkikbg.ru'], outbound: 'proxy' });
-      if (hasRu) routeRules.push({ rule_set: ['geosite-ru', 'geoip-ru'], outbound: 'direct' });
+      routeRules.push({ domain_suffix: ['oskolkikbg.ru'], action: 'route', outbound: 'proxy' });
+      if (hasRu) routeRules.push({ rule_set: ['geosite-ru', 'geoip-ru'], action: 'route', outbound: 'direct' });
     }
 
     const ruleSets = [];
@@ -426,27 +467,36 @@
     if (hasAds) addSet('geosite-ads', 'geosite-ads.srs');
     if (hasRu) { addSet('geosite-ru', 'geosite-ru.srs'); addSet('geoip-ru', 'geoip-ru.srs'); }
 
-    const route = { rules: routeRules, auto_detect_interface: true, final: 'proxy' };
+    const route = {
+      rules: routeRules,
+      default_domain_resolver: { server: 'dns-direct', strategy: 'ipv4_only' },
+      auto_detect_interface: true,
+      final: 'proxy'
+    };
     if (ruleSets.length) route.rule_set = ruleSets;
 
-    return {
+    const cfg = {
       log: o.logLevel === 'off' ? { disabled: true } : { level: o.logLevel === 'info' ? 'info' : 'warn', timestamp: false },
       experimental: { clash_api: { external_controller: '127.0.0.1:19090', secret: o.secret || '' } },
       dns: {
-        servers: [
-          { tag: 'dns-remote', address: (useCascade || !udpCapable) ? 'https://9.9.9.9/dns-query' : 'udp://9.9.9.9', strategy: 'ipv4_only', detour: 'proxy' },
-          { tag: 'dns-direct', address: o.directDns, strategy: 'ipv4_only', detour: 'direct' },
-          { tag: 'dns-block', address: 'rcode://success' }
-        ],
-        rules: dnsRules, final: 'dns-remote', strategy: 'ipv4_only'
+        servers: dnsServers,
+        rules: dnsRules,
+        final: 'dns-remote',
+        strategy: 'ipv4_only'
       },
       inbounds: [{
-        type: 'tun', tag: 'tun-in', address: ['172.19.0.1/30'], mtu: useCascade ? 1280 : 9000,
-        auto_route: true, strict_route: true, stack: ['gvisor', 'mixed', 'system'].includes(o.tunStack) ? o.tunStack : 'gvisor', sniff: true, sniff_override_destination: false
+        type: 'tun',
+        tag: 'tun-in',
+        address: ['172.19.0.1/30'],
+        mtu: useCascade ? 1280 : (useWarp ? 1400 : 9000),
+        auto_route: true,
+        strict_route: true
       }],
       outbounds,
       route
     };
+    if (endpoints.length) cfg.endpoints = endpoints;
+    return cfg;
   }
 
   const api = { AUTO_TAG, MAX_CORE_NODES, mergeNodeLists, parseKey, parseKeys, parseSubscription, buildConfig, isReality, isVision, uid };
