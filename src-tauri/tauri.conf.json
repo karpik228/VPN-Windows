@@ -18,7 +18,7 @@
         "resizable": true,
         "center": true,
         "backgroundColor": "#050505",
-        "visible": false
+        "visible": true
       }
     ],
     "security": {
@@ -35,6 +35,6 @@
       "icons/icon.ico"
     ],
     "publisher": "BrokeSec",
-    "shortDescription": "BrokeSec VPN Portable для Windows"
+    "shortDescription": "BrokeSec VPN для Windows"
   }
 }
