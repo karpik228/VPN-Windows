@@ -107,36 +107,30 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build Portable EXE
-        shell: pwsh
-        run: |
-          npx tauri build --no-bundle
-          if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
-          New-Item -ItemType Directory -Force -Path dist-portable | Out-Null
-          Copy-Item src-tauri/target/release/brokesec-desktop.exe dist-portable/BrokeSec-Portable.exe
-          Get-ChildItem dist-portable
+      - name: Build installer
+        run: npx tauri build
 
-      - name: Sign Portable EXE (ed25519)
+      - name: Sign installer (ed25519)
         shell: pwsh
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
-          $exe = Get-Item dist-portable/BrokeSec-Portable.exe
+          $exe = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
           if (-not $env:UPDATE_SIGNING_KEY) {
             Write-Warning "UPDATE_SIGNING_KEY не задан: релиз будет без подписи, автообновление работать не будет"
             exit 0
           }
           node -e "const c=require('crypto'),fs=require('fs');const k=c.createPrivateKey(process.env.UPDATE_SIGNING_KEY);const d=fs.readFileSync(process.argv[1]);fs.writeFileSync(process.argv[1]+'.sig',c.sign(null,d,k).toString('hex'))" $exe.FullName
-          if ($LASTEXITCODE -ne 0) { throw "Подпись BrokeSec-Portable.exe не удалась" }
-          Get-ChildItem dist-portable
+          if ($LASTEXITCODE -ne 0) { throw "Подпись установщика не удалась" }
+          Get-ChildItem src-tauri/target/release/bundle/nsis
 
       - name: Publish release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $files = @(Get-ChildItem dist-portable/* -Include *.exe,*.sig | ForEach-Object { $_.FullName })
-          $exe = Get-Item dist-portable/BrokeSec-Portable.exe
+          $files = @(Get-ChildItem src-tauri/target/release/bundle/nsis/* -Include *.exe,*.sig | ForEach-Object { $_.FullName })
+          $exe = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
           $sha = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
-          $notes = "Portable-версия для Windows 10/11 x64 (ядро Hiddify + WARP каскад, установка не требуется). Запускать с правами администратора.`n`nSHA-256: $sha"
+          $notes = "Установщик для Windows 10/11 x64 (ядро Hiddify + WARP каскад). Запускать с правами администратора.`n`nSHA-256: $sha"
           gh release create "v0.1.${{ github.run_number }}" @files --repo "${{ github.repository }}" --title "BrokeSec Desktop v0.1.${{ github.run_number }}" --notes $notes
