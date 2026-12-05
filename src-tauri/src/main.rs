@@ -1,12 +1,10 @@
 // BrokeSec Desktop (Portable): оболочка Tauri вокруг ядра Hiddify sing-box.
-// Интерфейс, разбор ключей и сборка конфига живут во фронтенде (src/app.js, src/core.js);
-// Rust отвечает за распаковку встроенного ядра, надёжное хранение настроек, сеть, трей, автозапуск и portable-обновления.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -24,6 +22,9 @@ const UPDATE_PUBKEY_HEX: &str = "e526278a8b1a8b55fdae95fa5966bef7d2a634b5fcd99be
 
 const BUNDLED_SINGBOX: &[u8] = include_bytes!("../bin/sing-box.exe");
 const BUNDLED_WINTUN: &[u8] = include_bytes!("../bin/wintun.dll");
+
+static DATA_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
+static CORE_EXTRACT_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 struct CoreState {
@@ -72,7 +73,7 @@ fn programdata_dir() -> Option<PathBuf> {
         .map(|p| PathBuf::from(p).join("BrokeSec"))
 }
 
-fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+fn resolve_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             let portable = exe_dir.join("BrokeSec-data");
@@ -91,6 +92,15 @@ fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(cached) = DATA_DIR_CACHE.get() {
+        return Ok(cached.clone());
+    }
+    let resolved = resolve_data_dir(app)?;
+    let _ = DATA_DIR_CACHE.set(resolved.clone());
+    Ok(resolved)
+}
+
 fn rules_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = data_dir(app)?.join("rules");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -104,6 +114,8 @@ fn bin_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn ensure_bundled_core(app: &AppHandle) -> Result<PathBuf, String> {
+    let _guard = CORE_EXTRACT_LOCK.lock().map_err(|e| e.to_string())?;
+
     let dir = bin_dir(app)?;
     let exe_path = dir.join("sing-box.exe");
     let dll_path = dir.join("wintun.dll");
@@ -132,7 +144,6 @@ fn ensure_bundled_core(app: &AppHandle) -> Result<PathBuf, String> {
 
         let _ = std::fs::write(&stamp_path, expected_stamp);
 
-        // Очищаем кэш старого ядра (например, после перехода с 1.11.4 на Hiddify 1.15)
         if let Ok(dd) = data_dir(app) {
             for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
                 let _ = std::fs::remove_file(dd.join(name));
@@ -152,11 +163,9 @@ fn replace_file_with_retry(src: &Path, dst: &Path) -> Result<(), String> {
             Ok(_) => return Ok(()),
             Err(e) => {
                 last_err = e.to_string();
-                if dst.exists() {
-                    if std::fs::copy(src, dst).is_ok() {
-                        let _ = std::fs::remove_file(src);
-                        return Ok(());
-                    }
+                if dst.exists() && std::fs::copy(src, dst).is_ok() {
+                    let _ = std::fs::remove_file(src);
+                    return Ok(());
                 }
             }
         }
@@ -346,7 +355,6 @@ fn store_read(app: AppHandle) -> Result<String, String> {
         return Ok(ok);
     }
 
-    // Миграция / восстановление из резерва в %ProgramData%\BrokeSec или старого %APPDATA%
     let mut legacy_candidates: Vec<PathBuf> = Vec::new();
     if let Some(pd) = programdata_dir() {
         legacy_candidates.push(pd.join("store.backup.json"));
@@ -373,7 +381,6 @@ fn store_write(app: AppHandle, json: String) -> Result<(), String> {
     serde_json::from_str::<serde_json::Value>(&json).map_err(|e| format!("Некорректный JSON настроек: {e}"))?;
     let dir = data_dir(&app)?;
     write_atomic_json(&dir, "store.json", &json)?;
-    // Зеркалим бэкап в ProgramData, чтобы при переносе portable exe в другую папку ключи не терялись
     if let Some(pd) = programdata_dir() {
         if std::fs::create_dir_all(&pd).is_ok() {
             let _ = write_atomic_json(&pd, "store.backup.json", &json);
@@ -698,8 +705,11 @@ async fn core_start(
     kill_core(&state).await;
     serde_json::from_str::<serde_json::Value>(&config).map_err(|e| format!("Конфиг повреждён: {e}"))?;
 
+    let app_clone = app.clone();
+    let exe = tokio::task::spawn_blocking(move || ensure_bundled_core(&app_clone))
+        .await
+        .map_err(|e| e.to_string())??;
     let data = data_dir(&app)?;
-    let exe = ensure_bundled_core(&app)?;
     let exe_dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
 
     let cfg_path = data.join("config.json");
@@ -798,6 +808,9 @@ fn kill_orphan_core(app: &AppHandle) {
     remove_config(app);
     #[cfg(windows)]
     if let Ok(exe) = core_exe(app) {
+        if !exe.exists() {
+            return;
+        }
         let p = plain_path(&exe).replace('\'', "''");
         let script = format!(
             "Get-CimInstance Win32_Process -Filter \"Name='sing-box.exe'\" | Where-Object {{ $_.ExecutablePath -eq '{p}' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
@@ -806,10 +819,10 @@ fn kill_orphan_core(app: &AppHandle) {
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .spawn()
         {
-            for _ in 0..50 {
+            for _ in 0..40 {
                 match child.try_wait() {
                     Ok(Some(_)) => break,
-                    Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(150)),
                     Err(_) => break,
                 }
             }
@@ -913,7 +926,7 @@ async fn install_update(
     let dir_str = plain_path(&dir).replace('\'', "''");
     let ps = format!(
         "Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue; \
-         for ($i=0; $i -lt 20; $i++) {{ try {{ Copy-Item -LiteralPath '{src_str}' -Destination '{dst_str}' -Force; break }} catch {{ Start-Sleep -Milliseconds 250 }} }}; \
+         for ($i=0; $i -lt 20; $i++) {{ try {{ Copy-Item -LiteralPath '{src_str}' -Destination '{dst_str}' -Force -ErrorAction Stop; break }} catch {{ Start-Sleep -Milliseconds 250 }} }}; \
          Start-Process -FilePath '{dst_str}'; \
          Remove-Item -LiteralPath '{dir_str}' -Recurse -Force -ErrorAction SilentlyContinue"
     );
@@ -1104,18 +1117,27 @@ fn main() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
-            kill_orphan_core(&handle);
-            let _ = ensure_bundled_core(&handle);
-            cleanup_update_dirs();
             let flags = app.state::<Flags>();
             match build_tray(app) {
                 Ok(()) => flags.tray_ok.store(true, Ordering::Relaxed),
                 Err(_) => flags.tray_ok.store(false, Ordering::Relaxed),
             }
             let hide = autostart_launch && flags.tray_ok.load(Ordering::Relaxed);
-            if !hide {
+            if hide {
+                if let Some(w) = handle.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+            } else {
                 show_main(&handle);
             }
+
+            // Фоновая подготовка ядра (не тормозит открытие окна)
+            let bg = handle.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                kill_orphan_core(&bg);
+                let _ = ensure_bundled_core(&bg);
+                cleanup_update_dirs();
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
