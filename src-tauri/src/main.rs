@@ -593,6 +593,9 @@ async fn kill_core(state: &CoreState) {
     let child = state.child.lock().ok().and_then(|mut g| g.take());
     if let Some(mut c) = child {
         let _ = tokio::time::timeout(Duration::from_secs(5), c.kill()).await;
+        // Даём Windows освободить TUN-адаптер, иначе новый запуск падает с
+        // «Cannot create a file when that file already exists».
+        tokio::time::sleep(Duration::from_millis(1500)).await;
     }
 }
 
