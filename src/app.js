@@ -69,6 +69,7 @@
     activeRelay: '',
     antiBsNodeIp: '',
     warpIp: '',
+    activeProto: '',
     warpStatus: '',
     delays: {},
     testing: false,
@@ -314,6 +315,8 @@
   function noteCoreLogForWarp(line) {
     if (!effWarp()) return;
     const low = String(line || '').toLowerCase();
+    // Строки про соединения пользователя (в них есть proxy-*-warp и чужие адреса) — не про точку WARP.
+    if (/outbound connection|outbound packet|inbound|dns:|router:|connection:|monitoring:|proxy-(hy2|vless|warp|direct|auto)/.test(low)) return;
     const m = String(line || '').match(WARP_IP_RE);
     if (m && (low.includes('warp') || low.includes('endpoint') || m[1].startsWith('162.159.') || m[1].startsWith('188.114.'))) {
       const ep = m[2] ? (m[1] + ':' + m[2]) : m[1];
@@ -336,7 +339,7 @@
   async function connect() {
     if (connecting || st.status === 'CONNECTING') return;
     if (!effCascade() && !activeProfile()) { openModal('add'); return; }
-    connecting = true; userStopped = false; st.status = 'CONNECTING'; st.error = ''; st.notice = null; st.progress = 0; st.step = 0; st.vpnIp = null; st.warpIp = ''; st.antiBsNodeIp = ''; st.warpStatus = effWarp() ? 'подключаю WARP…' : ''; renderAll();
+    connecting = true; userStopped = false; st.status = 'CONNECTING'; st.error = ''; st.notice = null; st.progress = 0; st.step = 0; st.vpnIp = null; st.warpIp = ''; st.activeProto = ''; st.antiBsNodeIp = ''; st.warpStatus = effWarp() ? 'подключаю WARP…' : ''; renderAll();
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
         const verdict = await connectOnce();
@@ -379,7 +382,7 @@
       checkAbort();
     }
     setStep(2, STEPS[2]);
-    const special = new Set([Core.AUTO_TAG, 'proxy', 'proxy-direct', 'proxy-warp', 'own', 'direct', 'block', 'dns-out']);
+    const special = new Set([Core.AUTO_TAG, 'proxy', 'proxy-direct', 'proxy-warp', 'proxy-auto', 'proxy-hy2', 'proxy-vless', 'proxy-hy2-direct', 'proxy-hy2-warp', 'proxy-vless-direct', 'proxy-vless-warp', 'own', 'direct', 'block', 'dns-out']);
     const build = () => {
       st.secret = randomSecret();
       const c = Core.buildConfig({
@@ -495,7 +498,7 @@
     userStopped = true;
     stopPollers();
     try { await invoke('core_stop'); } catch (_) {}
-    st.status = 'DISCONNECTED'; st.down = 0; st.up = 0; st.ping = -1; st.measuringPing = false; st.activeRelay = ''; st.antiBsNodeIp = ''; st.warpIp = ''; st.warpStatus = ''; st.since = 0; st.notice = null; st.vpnIp = null; st.step = -1;
+    st.status = 'DISCONNECTED'; st.down = 0; st.up = 0; st.ping = -1; st.measuringPing = false; st.activeRelay = ''; st.antiBsNodeIp = ''; st.warpIp = ''; st.activeProto = ''; st.warpStatus = ''; st.since = 0; st.notice = null; st.vpnIp = null; st.step = -1;
     hist.down.fill(0); hist.up.fill(0);
     log('Отключено');
     await saveNow();
@@ -548,6 +551,7 @@
       relay: String(relay).replace(/ \(БС\)$/, '').trim(),
       platform: 'windows'
     };
+    if (st.activeProto) payload.proto = st.activeProto;
     if (warp && st.warpIp) payload.warp_ip = st.warpIp;
     try { await invoke('send_telemetry', { payload: JSON.stringify(payload) }); } catch (_) {}
   }
@@ -579,7 +583,7 @@
       seenConn.forEach((_, k) => { if (!alive.has(k)) seenConn.delete(k); });
       store.route.direct += d; store.route.proxy += p; store.route.blocked += b;
       tick++;
-      if (tick % 4 === 0) { await refreshActiveRelay(); saveSoon(); renderStats(); }
+      if (tick % 4 === 0) { await refreshActiveRelay(); await refreshActiveProto(); saveSoon(); renderStats(); }
       drawGraph();
     } catch (_) {} finally { polling = false; }
   }
@@ -608,6 +612,24 @@
         await reconnectIfNeeded();
       }
     } finally { recovering = false; }
+  }
+
+  // Единый ключ: какой протокол сейчас выбрал автовыбор (hy2 или vless).
+  async function refreshActiveProto() {
+    const p = activeProfile();
+    if (effCascade() || !p || !p.outs || !p.outs.hy2 || !p.outs.vless) { if (st.activeProto) { st.activeProto = ''; } return; }
+    try {
+      const r = await clash('GET', '/proxies/proxy', null, 3000);
+      let now = r.json && r.json.now;
+      if (now === 'proxy-auto') { const a = await clash('GET', '/proxies/proxy-auto', null, 3000); now = a.json && a.json.now; }
+      const proto = now === 'proxy-vless' ? 'vless' : (now === 'proxy-hy2' ? 'hy2' : '');
+      if (proto && proto !== st.activeProto) {
+        st.activeProto = proto;
+        log('Протокол: ' + (proto === 'vless' ? 'VLESS Reality' : 'Hysteria 2'));
+        renderChain();
+        if (st.status === 'CONNECTED') sendStatus();
+      }
+    } catch (_) {}
   }
 
   async function refreshActiveRelay() {
@@ -908,6 +930,7 @@
     let mid = 'прямое';
     if (casc) mid = st.activeRelay ? nodeName(st.activeRelay) : 'авто-подбор';
     else if (warp) mid = st.warpIp ? ('WARP · ' + st.warpIp) : 'WARP каскад';
+    if (!casc && st.activeProto) mid += ' · ' + (st.activeProto === 'vless' ? 'VLESS' : 'Hy2');
     const live = liveNodesCount();
     const srv = p ? p.name : 'ключ не задан';
 
