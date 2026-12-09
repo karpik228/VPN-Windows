@@ -378,6 +378,9 @@
 
     const useCascade = o.cascade && o.nodes.length > 0;
     const useWarp = !useCascade && !!o.warpCascade && !!o.profile;
+    // Домен своего сервера (из ключа): его запросы всегда идут через туннель. IP-адреса не считаем.
+    const ownHost = o.profile && o.profile.server ? String(o.profile.server).trim().toLowerCase() : '';
+    const ownDomain = ownHost.includes('.') && !/^[0-9.:]+$/.test(ownHost) ? ownHost : '';
     // Единый ключ (Hysteria2 + VLESS): оба протокола в конфиге, ядро само выбирает лучший.
     const multi = !!(o.profile && o.profile.outs && o.profile.outs.hy2 && o.profile.outs.vless);
     const has = (f) => o.rules.includes(f);
@@ -404,7 +407,7 @@
     ];
     if (hasAds) dnsRules.push({ rule_set: ['geosite-ads'], action: 'predefined', rcode: 'NOERROR' });
     if (o.ruSplit) {
-      dnsRules.push({ domain_suffix: ['oskolkikbg.ru'], action: 'route', server: 'dns-remote' });
+      if (ownDomain) dnsRules.push({ domain_suffix: [ownDomain], action: 'route', server: 'dns-remote' });
       if (hasRu) dnsRules.push({ rule_set: ['geosite-ru'], action: 'route', server: 'dns-direct' });
     }
 
@@ -508,7 +511,7 @@
     routeRules.push({ process_name: ['Discord.exe', 'DiscordPTB.exe', 'DiscordCanary.exe'], action: 'route', outbound: discordOut });
     if (useCascade) routeRules.push({ protocol: 'quic', action: 'reject' });
     if (o.ruSplit) {
-      routeRules.push({ domain_suffix: ['oskolkikbg.ru'], action: 'route', outbound: 'proxy' });
+      if (ownDomain) routeRules.push({ domain_suffix: [ownDomain], action: 'route', outbound: 'proxy' });
       if (hasRu) routeRules.push({ rule_set: ['geosite-ru', 'geoip-ru'], action: 'route', outbound: 'direct' });
     }
 
