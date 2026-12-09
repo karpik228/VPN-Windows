@@ -266,9 +266,25 @@
     return { tag, name, protocol: 'Hysteria 2', server, port, out };
   }
 
+  // Единый ключ панели: brokesec:// + base64url(JSON {v, name, hy2, vless}).
+  function parseCombo(uri, idx) {
+    const body = uri.slice(uri.indexOf('://') + 3).split('#')[0].trim();
+    const txt = b64decode(body);
+    if (!txt) return null;
+    let j; try { j = JSON.parse(txt); } catch (_) { return null; }
+    if (!j || typeof j !== 'object') return null;
+    const hy = j.hy2 ? parseHy2(String(j.hy2).trim(), idx) : null;
+    const vl = j.vless ? parseVless(String(j.vless).trim(), idx) : null;
+    if (!hy && !vl) return null;
+    if (!hy || !vl) return hy || vl;
+    const name = String(j.name || '').trim() || hy.name;
+    return { tag: hy.tag, name, protocol: 'Hysteria 2 + VLESS', server: hy.server, port: hy.port, out: hy.out, outs: { hy2: hy.out, vless: vl.out } };
+  }
+
   function parseUriLine(line, idx) {
     try {
       const l = line.toLowerCase();
+      if (l.startsWith('brokesec://')) return parseCombo(line, idx);
       if (l.startsWith('vless://')) return parseVless(line, idx);
       if (l.startsWith('trojan://')) return parseTrojan(line, idx);
       if (l.startsWith('vmess://')) return parseVmess(line, idx);
@@ -324,8 +340,10 @@
     const line = String(raw || '').trim();
     if (!line) throw new Error('Вставьте ссылку на сервер');
     const n = parseUriLine(line, 1);
-    if (!n) throw new Error('Не удалось разобрать ключ. Поддерживаются hysteria2://, hy2://, vless://, trojan://, vmess://, ss://');
-    return { id: uid(), name: n.name, raw: line, protocol: n.protocol, server: n.server, port: n.port, out: n.out };
+    if (!n) throw new Error('Не удалось разобрать ключ. Поддерживаются brokesec://, hysteria2://, hy2://, vless://, trojan://, vmess://, ss://');
+    const prof = { id: uid(), name: n.name, raw: line, protocol: n.protocol, server: n.server, port: n.port, out: n.out };
+    if (n.outs) prof.outs = n.outs;
+    return prof;
   }
   function parseKeys(text) {
     const res = []; const errors = [];
@@ -360,13 +378,15 @@
 
     const useCascade = o.cascade && o.nodes.length > 0;
     const useWarp = !useCascade && !!o.warpCascade && !!o.profile;
+    // Единый ключ (Hysteria2 + VLESS): оба протокола в конфиге, ядро само выбирает лучший.
+    const multi = !!(o.profile && o.profile.outs && o.profile.outs.hy2 && o.profile.outs.vless);
     const has = (f) => o.rules.includes(f);
     const hasAds = has('geosite-ads.srs');
     const hasRu = o.ruSplit && has('geosite-ru.srs') && has('geoip-ru.srs');
     const rsPath = (f) => (o.rulesDir + '/' + f).replace(/\\/g, '/');
 
     const ownOut = o.profile && o.profile.out ? JSON.parse(JSON.stringify(o.profile.out)) : null;
-    const udpCapable = ownOut && (
+    const udpCapable = !multi && ownOut && (
       /^(hysteria2?|tuic)$/i.test(String(ownOut.type)) ||
       (String(ownOut.type).toLowerCase() === 'vless' && isVision(o.profile))
     );
@@ -409,6 +429,38 @@
       outbounds.push({ type: 'urltest', tag: AUTO_TAG, outbounds: tags.slice(0, MAX_URLTEST), url: 'https://www.gstatic.com/generate_204', interval: '5m', tolerance: 150, interrupt_exist_connections: false });
       const def = o.selectedRelay !== 'auto' && tags.includes(rawSel) ? rawSel : AUTO_TAG;
       outbounds.push({ type: 'selector', tag: 'proxy', outbounds: [AUTO_TAG, ...tags], default: def, interrupt_exist_connections: true });
+    } else if (multi) {
+      const legs = [['hy2', o.profile.outs.hy2], ['vless', o.profile.outs.vless]];
+      const pin = String(o.protocol || 'auto');
+      const groups = [];
+      const directTags = []; const warpTags = [];
+      legs.forEach(([name, src]) => {
+        const base = JSON.parse(JSON.stringify(src));
+        delete base.domain_resolver; delete base.detour;
+        const tag = 'proxy-' + name;
+        if (useWarp) {
+          const d = JSON.parse(JSON.stringify(base)); d.tag = tag + '-direct';
+          const w = JSON.parse(JSON.stringify(base)); w.tag = tag + '-warp'; w.detour = 'warp';
+          // Через WARP (UDP внутри UDP) фиксированная скорость brutal душит канал: пусть hysteria2 подстраивается сама.
+          delete w.up_mbps; delete w.down_mbps;
+          outbounds.push({ type: 'fallback', tag, outbounds: [tag + '-warp', tag + '-direct'], blacklist_timeout: '30s' }, d, w);
+          directTags.push(tag + '-direct'); warpTags.push(tag + '-warp');
+        } else {
+          base.tag = tag;
+          if (TCP_DIALER_TYPES.has(String(base.type).toLowerCase())) base.connect_timeout = '6s';
+          outbounds.push(base);
+        }
+        groups.push(tag);
+      });
+      if (useWarp) {
+        // proxy-direct: через него ядро регистрирует устройство WARP (если UDP закрыт, регистрация идёт через VLESS).
+        outbounds.push({ type: 'fallback', tag: 'proxy-direct', outbounds: directTags, blacklist_timeout: '30s' });
+        outbounds.push({ type: 'fallback', tag: 'proxy-warp', outbounds: warpTags, blacklist_timeout: '30s' });
+        endpoints.push({ type: 'warp', tag: 'warp', mode: 'awg', mtu: 1400, profile: { detour: 'proxy-direct' }, scanner: { enabled: true } });
+      }
+      outbounds.push({ type: 'urltest', tag: 'proxy-auto', outbounds: groups, url: 'https://www.gstatic.com/generate_204', interval: '3m', tolerance: 120, interrupt_exist_connections: false });
+      const def = pin === 'hy2' || pin === 'vless' ? 'proxy-' + pin : 'proxy-auto';
+      outbounds.push({ type: 'selector', tag: 'proxy', outbounds: ['proxy-auto', ...groups], default: def, interrupt_exist_connections: true });
     } else if (useWarp) {
       const directOut = JSON.parse(JSON.stringify(o.profile.out));
       directOut.tag = 'proxy-direct';
