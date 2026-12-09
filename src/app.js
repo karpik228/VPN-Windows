@@ -532,7 +532,8 @@
     if (st.status !== 'CONNECTED' || store.settings.sendStatus === false) return;
     const p = activeProfile();
     if (!p || !p.out || p.out.type !== 'hysteria2' || !p.out.password) return;
-    if (!/(^|\.)oskolkikbg\.ru$/i.test(String(p.server || ''))) return;
+    const panelHost = String(p.server || '').trim().toLowerCase();
+    if (!panelHost.includes('.') || /^[0-9.:]+$/.test(panelHost) || !/^[a-z0-9.-]+$/.test(panelHost)) return;
     if (Date.now() - netKindAt > 40000) {
       try { netKind = await invoke('net_type'); } catch (_) { netKind = 'unknown'; }
       netKindAt = Date.now();
@@ -557,7 +558,7 @@
     };
     if (st.activeProto) payload.proto = st.activeProto;
     if (warp && st.warpIp) payload.warp_ip = st.warpIp;
-    try { await invoke('send_telemetry', { payload: JSON.stringify(payload) }); } catch (_) {}
+    try { await invoke('send_telemetry', { host: panelHost, payload: JSON.stringify(payload) }); } catch (_) {}
   }
 
   let polling = false; let tick = 0;
@@ -1274,7 +1275,7 @@
       row('Discord через мой ключ', 'Только если ваш сервер доступен и во время белых списков. Обычно оставьте выключенным', sw(s.discordOwn, 'set-discord', 'Discord через мой ключ')) +
       '<div class="sect">ПРИВАТНОСТЬ</div>' +
       `<div class="setrow col"><div><div class="nm">Журнал</div><div class="hint">Для отлова IP узла WARP нужен режим «Подробно»</div></div>${seg(3, lv, `<button class="${lv === 0 ? 'on' : ''}" data-action="set-loglevel" data-v="off">Выкл</button><button class="${lv === 1 ? 'on' : ''}" data-action="set-loglevel" data-v="warn">Ошибки</button><button class="${lv === 2 ? 'on' : ''}" data-action="set-loglevel" data-v="info">Подробно</button>`)}</div>` +
-      row('Отправлять статус в панель', 'Тип сети, версия и режим (прямой / WARP / Анти-БС) уходят на ваш сервер oskolkikbg.ru', sw(s.sendStatus !== false, 'set-sendstatus', 'Статус в панель')) +
+      row('Отправлять статус в панель', 'Тип сети, версия и режим (прямой / WARP / Анти-БС) уходят на ваш сервер', sw(s.sendStatus !== false, 'set-sendstatus', 'Статус в панель')) +
       row('Показывать мой IP и страну', 'Адрес запрашивается у ipwho.is (до и после подключения)', sw(s.showIp, 'set-showip', 'Показывать IP')) +
       '<div class="sect">ОБНОВЛЕНИЯ</div>' +
       row('Проверять обновления', 'При запуске и раз в 6 часов. Установщик проверяется цифровой подписью', sw(s.autoUpdate, 'set-autoupd', 'Проверять обновления')) +
