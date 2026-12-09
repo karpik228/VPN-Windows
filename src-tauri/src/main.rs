@@ -387,10 +387,19 @@ async fn resolve_ipv4(host: String) -> String {
 
 // ---------- статус клиента для панели ----------
 
-const TELEMETRY_URL: &str = "https://oskolkikbg.ru/kbg-ctrl-94a7/client-status";
+// Адрес панели берётся из ключа пользователя (сервер профиля), в приложении он не зашит.
+const TELEMETRY_PATH: &str = "/kbg-ctrl-94a7/client-status";
 
 #[tauri::command]
-async fn send_telemetry(payload: String) -> Result<(), String> {
+async fn send_telemetry(host: String, payload: String) -> Result<(), String> {
+    let host = host.trim().to_lowercase();
+    let ok_host = host.len() <= 253
+        && host.contains('.')
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && !host.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if !ok_host {
+        return Err("Недопустимый адрес панели".into());
+    }
     if payload.len() > 4096 {
         return Err("Слишком большой статус".into());
     }
@@ -399,7 +408,7 @@ async fn send_telemetry(payload: String) -> Result<(), String> {
         return Err("Ожидался объект".into());
     }
     let resp = http_client(6)?
-        .post(TELEMETRY_URL)
+        .post(format!("https://{host}{TELEMETRY_PATH}"))
         .header("Content-Type", "application/json; charset=utf-8")
         .body(payload)
         .send()
