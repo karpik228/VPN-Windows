@@ -47,6 +47,7 @@
     warpCascadeUserSet: false,
     ruSplit: true,
     selectedRelay: 'auto',
+    protocol: 'auto', // единый ключ: 'auto' | 'hy2' | 'vless'
     procBypass: [],
     traffic: {},
     route: { direct: 0, proxy: 0, blocked: 0 },
@@ -143,6 +144,7 @@
     if (st.logs.length > 2000) st.logs.splice(0, st.logs.length - 2000);
     if (modal === 'logs' && !logRenderQueued) { logRenderQueued = true; requestAnimationFrame(() => { logRenderQueued = false; if (modal === 'logs') renderModal(); }); }
   }
+  function isCombo() { const p = activeProfile(); return !!(p && p.outs && p.outs.hy2 && p.outs.vless); }
   function activeProfile() { return store.profiles.find((p) => p.id === store.activeProfileId) || store.profiles[0] || null; }
   function effCascade() {
     if (!activeProfile()) return true;
@@ -213,6 +215,7 @@
     if (store.activeSubId !== BUILTIN_ID && !store.subs.find((s) => s.id === store.activeSubId)) store.activeSubId = BUILTIN_ID;
     if (!store.route) store.route = { direct: 0, proxy: 0, blocked: 0 };
     if (!store.traffic) store.traffic = {};
+    if (!['auto', 'hy2', 'vless'].includes(store.protocol)) store.protocol = 'auto';
     if (!Array.isArray(store.procBypass)) store.procBypass = [];
     if (!Array.isArray(store.liveTags)) store.liveTags = [];
     if (!Array.isArray(store.profiles)) store.profiles = [];
@@ -392,6 +395,7 @@
         warpCascade: useWarp,
         ruSplit: store.ruSplit,
         selectedRelay: store.selectedRelay,
+        protocol: store.protocol,
         preferredTags: store.liveTags,
         rulesDir: st.paths.rules,
         rules: st.rulesPresent,
@@ -614,6 +618,23 @@
     } finally { recovering = false; }
   }
 
+  // Переключение протокола на лету (без переподключения): меняем выбор селектора ядра.
+  async function setProto(mode) {
+    store.protocol = mode; saveSoon();
+    st.activeProto = '';
+    renderProto(); renderHeader();
+    if (st.status !== 'CONNECTED' || effCascade() || !isCombo()) return;
+    const name = mode === 'auto' ? 'proxy-auto' : 'proxy-' + mode;
+    try {
+      const r = await clash('PUT', '/proxies/proxy', { name });
+      if (r.status >= 300) { toast('Протокол не принят ядром'); return; }
+      await refreshActiveProto();
+      await probeLink();
+      refreshIp('vpn');
+      toast(mode === 'auto' ? 'Протокол: авто' : 'Протокол: ' + protoName(mode));
+    } catch (_) { toast('Не удалось переключить протокол'); }
+  }
+
   // Единый ключ: какой протокол сейчас выбрал автовыбор (hy2 или vless).
   async function refreshActiveProto() {
     const p = activeProfile();
@@ -626,7 +647,7 @@
       if (proto && proto !== st.activeProto) {
         st.activeProto = proto;
         log('Протокол: ' + (proto === 'vless' ? 'VLESS Reality' : 'Hysteria 2'));
-        renderChain();
+        renderChain(); renderHeader(); renderProto();
         if (st.status === 'CONNECTED') sendStatus();
       }
     } catch (_) {}
@@ -781,6 +802,7 @@
     renderTelemetry();
     renderIp();
     renderKey();
+    renderProto();
     renderCascade();
     renderWarp();
     renderRu();
@@ -793,7 +815,9 @@
   function renderHeader() {
     const on = st.status === 'CONNECTED';
     const label = { DISCONNECTED: 'ОТКЛЮЧЕНО', CONNECTING: 'ПОДКЛЮЧЕНИЕ', CONNECTED: 'ЗАЩИЩЕНО', ERROR: 'СБОЙ' }[st.status];
-    const modeTag = effCascade() ? 'HY2 • АНТИ-БС' : (effWarp() ? 'HY2 • WARP' : 'HY2 • ПРЯМОЙ');
+    const combo = isCombo() && !effCascade();
+    const pn = combo ? (st.activeProto === 'vless' ? 'VLESS' : st.activeProto === 'hy2' ? 'HY2' : (store.protocol === 'vless' ? 'VLESS' : store.protocol === 'hy2' ? 'HY2' : 'АВТО')) : 'HY2';
+    const modeTag = effCascade() ? 'HY2 • АНТИ-БС' : (effWarp() ? pn + ' • WARP' : pn + ' • ПРЯМОЙ');
     $('statusChip').className = 'schip ' + st.status.toLowerCase();
     $('statusChip').innerHTML = '<i></i><span>' + label + '</span><span class="modepill">' + modeTag + '</span>' + (on ? '<b class="mono" id="clock">' + fmtClock(Date.now() - st.since) + '</b>' : '');
   }
@@ -1017,14 +1041,32 @@
     const p = activeProfile();
     if (!p) {
       $('keyCard').innerHTML = `<div class="empty hud"><div class="eyebrow mono">01 · СВОЙ КЛЮЧ</div><h3>Ключ не обязателен</h3>
-        <p>Без ключа работает каскад из открытых списков. Свой сервер быстрее и надёжнее: скопируйте ссылку hysteria2:// или vless:// и нажмите Ctrl+V в любом месте окна.</p>
+        <p>Без ключа работает каскад из открытых списков. Свой сервер быстрее и надёжнее: скопируйте ссылку brokesec://, hysteria2:// или vless:// и нажмите Ctrl+V в любом месте окна.</p>
         <button class="btn block" data-action="open-add">Добавить ключ</button></div>`;
       return;
     }
     $('keyCard').innerHTML = `<div class="card hud"><div class="eyebrow mono">01 · КЛЮЧ</div><div class="row sb"><h3>Ваш сервер</h3>
       <div class="row"><button class="btn sm" data-action="open-add">+ Добавить</button>
       <button class="btn sm ghost" data-action="open-keys">Все (${store.profiles.length})</button></div></div>
-      <div class="keyline"><div class="grow"><div class="n ell">${esc(p.name)}</div><div class="a ell">${esc(p.protocol)} · ${esc(p.server)}:${p.port}</div></div></div></div>`;
+      <div class="keyline"><div class="grow"><div class="n ell">${esc(p.name)}</div><div class="a ell">${esc(p.protocol)} · ${esc(p.server)}:${p.port}</div></div></div>
+      ${isCombo() ? '<div class="hint" style="margin-top:8px">Единый ключ: два протокола в одной ссылке. Приложение само берёт тот, что работает лучше именно сейчас в вашей сети.</div>' : ''}</div>`;
+  }
+
+  // Карточка «Протокол»: только для единого ключа (Hysteria 2 + VLESS).
+  function protoName(x) { return x === 'vless' ? 'VLESS Reality' : x === 'hy2' ? 'Hysteria 2' : ''; }
+  function renderProto() {
+    const root = $('protoCard'); if (!root) return;
+    if (!isCombo()) { root.innerHTML = ''; return; }
+    const cur = store.protocol; const idx = cur === 'auto' ? 0 : cur === 'hy2' ? 1 : 2;
+    const on = st.status === 'CONNECTED';
+    const now = on && st.activeProto ? ('Сейчас: ' + protoName(st.activeProto)) : (on ? 'Определяю протокол…' : 'Подключитесь, чтобы увидеть активный протокол');
+    const tip = cur === 'auto'
+      ? 'Авто: приложение само выбирает самый быстрый протокол и переключается при смене сети или блокировке'
+      : (cur === 'hy2' ? 'Только Hysteria 2: максимальная скорость, но нужен открытый UDP' : 'Только VLESS Reality: маскируется под обычный сайт, работает там, где UDP закрыт');
+    put('protoCard', `<div class="card hud ${on ? 'red' : ''}"><div class="eyebrow mono">02 · ПРОТОКОЛ</div><h3>Единый ключ</h3>
+      <div class="hint">${esc(tip)}</div>
+      ${seg(3, idx, `<button class="${idx === 0 ? 'on' : ''}" data-action="proto-auto">Авто</button><button class="${idx === 1 ? 'on' : ''}" data-action="proto-hy2">Hy2</button><button class="${idx === 2 ? 'on' : ''}" data-action="proto-vless">VLESS</button>`)}
+      <div class="mono meta">${esc(now)}${effCascade() ? '<br>Сейчас включён каскад Анти-БС: выбор протокола вступит в силу после его отключения' : ''}</div></div>`);
   }
 
   function animatedRender(root, fn) {
@@ -1046,7 +1088,7 @@
     const mode = activeProfile() ? (st.forceCascade ? 'on' : store.cascadeMode) : 'on';
     const segIdx = mode === 'off' ? 0 : mode === 'auto' ? 1 : 2;
     const stamp = store.lastSubUpdate ? new Date(store.lastSubUpdate).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' }) : 'ещё не загружались';
-    put('cascadeCard', `<div class="card hud ${casc ? 'red' : ''}"><div class="eyebrow mono">02 · КАСКАД</div><h3>«Анти белые списки»</h3>
+    put('cascadeCard', `<div class="card hud ${casc ? 'red' : ''}"><div class="eyebrow mono">03 · КАСКАД</div><h3>«Анти белые списки»</h3>
       <div class="hint">Авто: переключает на каскад при сбое сервера${activeProfile() ? '' : '. Без своего ключа включён всегда'}</div>
       ${seg(3, segIdx, `<button class="${segIdx === 0 ? 'on' : ''}" data-action="cascade-off">Выкл</button><button class="${segIdx === 1 ? 'on' : ''}" data-action="cascade-auto">Авто</button><button class="${segIdx === 2 ? 'on' : ''}" data-action="cascade-on">Каскад</button>`)}
       <div class="mono meta">${esc(subLabel())}<br>${store.nodes.length ? 'узлов ' + store.nodes.length + (st.status === 'CONNECTED' && casc ? ' · живых ' + live : '') : 'узлы подтянутся при подключении'} · ${esc(stamp)}</div>
@@ -1062,13 +1104,13 @@
       : (st.status === 'CONNECTED' && st.warpStatus
           ? ('Прячет адрес сервера · ' + st.warpStatus)
           : 'Прячет адрес сервера за Cloudflare (AmneziaWG + сканер)');
-    put('warpCard', `<div class="card hud ${store.warpCascade && !casc ? 'red' : ''}"><div class="eyebrow mono">03 · WARP КАСКАД</div><div class="row sb"><div class="grow"><h3>Каскад через WARP</h3>
+    put('warpCard', `<div class="card hud ${store.warpCascade && !casc ? 'red' : ''}"><div class="eyebrow mono">04 · WARP КАСКАД</div><div class="row sb"><div class="grow"><h3>Каскад через WARP</h3>
       <div class="hint">${esc(hint)}</div></div>
       <button class="sw ${store.warpCascade ? 'on' : ''}" data-action="toggle-warp" role="switch" aria-checked="${store.warpCascade}" aria-label="Каскад через WARP"></button></div></div>`);
   }
 
   function renderRu() {
-    put('ruCard', `<div class="card hud red"><div class="eyebrow mono">04 · МАРШРУТЫ</div><div class="row sb"><div class="grow"><h3>Умный обход для РФ</h3>
+    put('ruCard', `<div class="card hud red"><div class="eyebrow mono">05 · МАРШРУТЫ</div><div class="row sb"><div class="grow"><h3>Умный обход для РФ</h3>
       <div class="hint">Российские сайты идут напрямую, остальное через узел${store.procBypass.length ? ' · процессов напрямую: ' + store.procBypass.length : ''}</div></div>
       <button class="sw ${store.ruSplit ? 'on' : ''}" data-action="toggle-ru" role="switch" aria-checked="${store.ruSplit}" aria-label="Умный обход для РФ"></button></div>
       <div class="row" style="margin-top:10px"><button class="btn grow" data-action="open-procs">Процессы напрямую (${store.procBypass.length})</button>
@@ -1082,7 +1124,7 @@
     const r = store.route; const sum = r.direct + r.proxy + r.blocked; const rt = Math.max(1, sum);
     const pp = (r.proxy / rt) * 100; const dp = (r.direct / rt) * 100; const bp = sum > 0 ? Math.max(0, 100 - pp - dp) : 0;
     const grad = sum > 0 ? `conic-gradient(var(--red) 0 ${pp}%, #F2F2F2 ${pp}% ${pp + dp}%, #3A3A40 ${pp + dp}% 100%)` : 'conic-gradient(#111113 0 100%)';
-    $('statsCard').innerHTML = `<div class="card hud"><div class="eyebrow mono">05 · СТАТИСТИКА</div><div class="hint" style="margin:0">Трафик за неделю</div>
+    $('statsCard').innerHTML = `<div class="card hud"><div class="eyebrow mono">06 · СТАТИСТИКА</div><div class="hint" style="margin:0">Трафик за неделю</div>
       <div class="big">${esc(fmtBytes(total))}</div>
       <div class="bars">${week.map((w, i) => { const f = w[1] / max; return `<div class="${i === 6 ? 'today' : f > 0.6 ? 'hi' : ''}" style="height:${Math.max(3, Math.round(80 * f))}px"></div>`; }).join('')}</div>
       <div class="days">${week.map((w, i) => `<span class="${i === 6 ? 'today' : ''}">${w[0]}</span>`).join('')}</div>
@@ -1180,7 +1222,7 @@
     const activeId = document.activeElement && document.activeElement.id;
     let html = '';
     if (modal === 'add') {
-      html = sheet('Добавить ключ', '<textarea id="keyInput" placeholder="hysteria2://пароль@сервер:443?sni=…#Имя" spellcheck="false"></textarea><div class="hint">Можно вставить несколько ссылок, каждую с новой строки</div>',
+      html = sheet('Добавить ключ', '<textarea id="keyInput" placeholder="brokesec://… или hysteria2://пароль@сервер:443?sni=…#Имя" spellcheck="false"></textarea><div class="hint">Подходит единый ключ brokesec:// из панели (Hysteria 2 + VLESS) и обычные ссылки. Можно вставить несколько, каждую с новой строки</div>',
         '<button class="btn" data-action="paste-key">Вставить из буфера</button><button class="btn primary" data-action="save-key">Сохранить</button>');
     } else if (modal === 'keys') {
       html = sheet('Ключи (' + store.profiles.length + ')', store.profiles.map((p) => `<div class="node ${p.id === store.activeProfileId ? 'sel' : ''}" data-action="pick-key" data-id="${esc(p.id)}"><div class="grow"><div class="nm ell">${esc(p.name)}</div><div class="ad ell">${esc(p.protocol)} · ${esc(p.server)}:${p.port}</div></div><button class="btn sm ghost" data-action="del-key" data-id="${esc(p.id)}" aria-label="Удалить">✕</button></div>`).join('') || '<div class="hint">Ключей пока нет</div>',
@@ -1338,6 +1380,9 @@
       store.cascadeMode = 'on'; store.cascadeModeUserSet = true; st.forceCascade = false;
       saveSoon(); renderAll(); reconnectIfNeeded();
     },
+    'proto-auto': () => setProto('auto'),
+    'proto-hy2': () => setProto('hy2'),
+    'proto-vless': () => setProto('vless'),
     'toggle-warp': () => {
       if (store.warpCascade) { openModal('confirm-warp-off'); return; }
       store.warpCascade = true; store.warpCascadeUserSet = true;
@@ -1441,7 +1486,7 @@
   document.addEventListener('paste', (ev) => {
     const tgt = ev.target; if (tgt && /^(INPUT|TEXTAREA)$/.test(tgt.tagName)) return;
     const text = (ev.clipboardData && ev.clipboardData.getData('text')) || '';
-    if (!/(hysteria2|hy2|vless|trojan|vmess|ss):\/\//i.test(text)) return;
+    if (!/(brokesec|hysteria2|hy2|vless|trojan|vmess|ss):\/\//i.test(text)) return;
     try { addKeysFromText(text, false); } catch (e) { toast(e.message); }
   });
   document.addEventListener('mousemove', (ev) => {
