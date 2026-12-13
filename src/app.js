@@ -315,6 +315,20 @@
     await refreshAntiBsIp();
     st.ipLoading = false; renderIp();
   }
+  // Готовый профиль WARP из пула (warp_pool.json рядом с интерфейсом): номер выбирается случайно один раз
+  // и запоминается, чтобы устройство не менялось от запуска к запуску. Нет пула — ядро регистрирует WARP само.
+  async function pickWarpProfile() {
+    try {
+      const res = await fetch('warp_pool.json', { cache: 'no-store' });
+      if (!res.ok) return null;
+      const pool = await res.json();
+      if (!Array.isArray(pool) || !pool.length) return null;
+      let idx = Number.isInteger(store.warpPoolIdx) ? store.warpPoolIdx : -1;
+      if (idx < 0 || idx >= pool.length) { idx = Math.floor(Math.random() * pool.length); store.warpPoolIdx = idx; saveSoon(); }
+      log('WARP: готовый профиль из пула #' + idx + ' (без регистрации)');
+      return pool[idx];
+    } catch (_) { return null; }
+  }
   function noteCoreLogForWarp(line) {
     if (!effWarp()) return;
     const low = String(line || '').toLowerCase();
@@ -384,6 +398,7 @@
       try { await updateSubscription(true); } catch (e) { if (!store.nodes.length) throw new Error('Не удалось загрузить узлы: ' + e.message + '\nПроверьте интернет без VPN.'); }
       checkAbort();
     }
+    if (useWarp) st.warpProfile = await pickWarpProfile();
     setStep(2, STEPS[2]);
     const special = new Set([Core.AUTO_TAG, 'proxy', 'proxy-direct', 'proxy-warp', 'proxy-auto', 'proxy-hy2', 'proxy-vless', 'proxy-hy2-direct', 'proxy-hy2-warp', 'proxy-vless-direct', 'proxy-vless-warp', 'own', 'direct', 'block', 'dns-out']);
     const build = () => {
@@ -402,7 +417,8 @@
         procBypass: store.procBypass,
         secret: st.secret,
         logLevel: store.settings.logLevel,
-        discordOwn: store.settings.discordOwn && !st.forceCascade
+        discordOwn: store.settings.discordOwn && !st.forceCascade,
+        warpProfile: useWarp ? st.warpProfile : null
       });
       st.coreTags = c.outbounds.filter((o) => !special.has(o.tag)).map((o) => o.tag);
       return c;
@@ -981,7 +997,7 @@
     const oldTxt = st.realIp ? st.realIp.ip : (st.ipLoading && !on ? 'определение…' : '—');
     const curTxt = on ? (st.vpnIp ? st.vpnIp.ip : 'определение…') : '—';
     const bsTxt = casc ? (st.antiBsNodeIp || (on ? 'подбор…' : '—')) : 'не активен';
-    const warpTxt = warp ? (st.warpIp || (on ? 'поиск…' : 'авто')) : 'не активен';
+    const warpTxt = warp ? (st.warpIp || (on ? 'активен' : 'авто')) : 'не активен';
 
     const cell = (label, val, cc, hot, dim) => `
       <div class="ipcell ${hot ? 'hot' : ''} ${dim ? 'dim' : ''}" data-action="copy-ip" data-label="${esc(label)}" data-ip="${esc(val)}">

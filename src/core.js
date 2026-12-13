@@ -373,7 +373,8 @@
       nodes: [],
       directDns: '77.88.8.8',
       logLevel: 'info',
-      discordOwn: false
+      discordOwn: false,
+      warpProfile: null
     }, opts);
 
     const useCascade = o.cascade && o.nodes.length > 0;
@@ -401,15 +402,27 @@
       { tag: 'dns-direct', type: 'udp', server: o.directDns }
     ];
 
+    // Готовый профиль WARP из пула (без регистрации через API Cloudflare, закрытый в РФ).
+    // Ядро Hiddify читает его из корня эндпоинта и строго отвергает лишние поля (например client_id).
+    const warpPreset = sanitizeWarpProfile(o.warpProfile);
+    const warpEndpoint = () => Object.assign(
+      { type: 'warp', tag: 'warp', mode: 'awg', mtu: 1400, scanner: { enabled: true } },
+      warpPreset ? warpPreset : { profile: { detour: 'proxy-direct' } }
+    );
+
     const dnsRules = [
       { domain_suffix: DISCORD_DOMAINS, action: 'route', server: 'dns-remote' },
       { domain_suffix: SPEEDTEST_DOMAINS, action: 'route', server: 'dns-remote' }
     ];
     if (hasAds) dnsRules.push({ rule_set: ['geosite-ads'], action: 'predefined', rcode: 'NOERROR' });
     if (o.ruSplit) {
-      if (ownDomain) dnsRules.push({ domain_suffix: [ownDomain], action: 'route', server: 'dns-remote' });
+      // Домен своего сервера и проверки WARP резолвим напрямую: через dns-remote (detour proxy) выходит круг,
+      // если прямой путь к серверу закрыт, а WARP ждёт готовности proxy.
+      if (ownDomain) dnsRules.push({ domain_suffix: [ownDomain], action: 'route', server: useWarp ? 'dns-direct' : 'dns-remote' });
       if (hasRu) dnsRules.push({ rule_set: ['geosite-ru'], action: 'route', server: 'dns-direct' });
     }
+
+    if (useWarp) dnsRules.unshift({ domain_suffix: ['gstatic.com', 'cloudflareclient.com', 'cloudflare.com', 'cloudflare-dns.com'], action: 'route', server: 'dns-direct' });
 
     const outbounds = [];
     const endpoints = [];
@@ -459,7 +472,7 @@
         // proxy-direct: через него ядро регистрирует устройство WARP (если UDP закрыт, регистрация идёт через VLESS).
         outbounds.push({ type: 'fallback', tag: 'proxy-direct', outbounds: directTags, blacklist_timeout: '30s' });
         outbounds.push({ type: 'fallback', tag: 'proxy-warp', outbounds: warpTags, blacklist_timeout: '30s' });
-        endpoints.push({ type: 'warp', tag: 'warp', mode: 'awg', mtu: 1400, profile: { detour: 'proxy-direct' }, scanner: { enabled: true } });
+        endpoints.push(warpEndpoint());
       }
       outbounds.push({ type: 'urltest', tag: 'proxy-auto', outbounds: groups, url: 'https://www.gstatic.com/generate_204', interval: '3m', tolerance: 120, interrupt_exist_connections: false });
       const def = pin === 'hy2' || pin === 'vless' ? 'proxy-' + pin : 'proxy-auto';
@@ -480,14 +493,7 @@
         warpOut
       );
 
-      endpoints.push({
-        type: 'warp',
-        tag: 'warp',
-        mode: 'awg',
-        mtu: 1400,
-        profile: { detour: 'proxy-direct' },
-        scanner: { enabled: true }
-      });
+      endpoints.push(warpEndpoint());
     } else {
       const out = JSON.parse(JSON.stringify(o.profile.out));
       out.tag = 'proxy'; delete out.domain_resolver; delete out.detour;
@@ -550,6 +556,22 @@
     };
     if (endpoints.length) cfg.endpoints = endpoints;
     return cfg;
+  }
+
+  // Оставляет только поля, которые принимает ядро: private_key, interface.addresses, peers[].public_key/endpoint.
+  function sanitizeWarpProfile(p) {
+    if (!p || typeof p !== 'object' || !p.private_key) return null;
+    const out = { private_key: p.private_key };
+    const ad = p.interface && p.interface.addresses;
+    if (ad) { out.interface = { addresses: {} }; ['v4', 'v6'].forEach((k) => { if (ad[k]) out.interface.addresses[k] = ad[k]; }); }
+    const peers = (Array.isArray(p.peers) ? p.peers : []).filter((x) => x && x.public_key).map((x) => {
+      const peer = { public_key: x.public_key };
+      if (x.endpoint) { peer.endpoint = {}; ['v4', 'v6', 'host', 'ports'].forEach((k) => { if (x.endpoint[k] !== undefined) peer.endpoint[k] = x.endpoint[k]; }); }
+      return peer;
+    });
+    if (!peers.length || !out.interface) return null;
+    out.peers = peers;
+    return out;
   }
 
   const api = { AUTO_TAG, MAX_CORE_NODES, mergeNodeLists, parseKey, parseKeys, parseSubscription, buildConfig, isReality, isVision, uid };
